@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -90,4 +91,49 @@ func TestRejectIncompleteHandlerDependencies(t *testing.T) {
 	svc.subscriber = nil
 	require.ErrorIs(t, RegisterMessageHandler(svc, cfg), errspkg.ErrSubscriberRequired)
 	require.Empty(t, svc.handlers)
+}
+
+type connectedPublisher struct {
+	message.Publisher
+	connected atomic.Bool
+}
+
+func (p *connectedPublisher) TransportConnected() bool { return p.connected.Load() }
+
+type connectedSubscriber struct {
+	message.Subscriber
+	connected atomic.Bool
+}
+
+func (s *connectedSubscriber) TransportConnected() bool { return s.connected.Load() }
+
+func TestReadinessTracksConnectionRecovery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	svc := newTestService(t)
+	pub := &connectedPublisher{Publisher: svc.publisher}
+	sub := &connectedSubscriber{Subscriber: svc.subscriber}
+	svc.publisher, svc.subscriber = pub, sub
+	require.ErrorIs(t, svc.Ready(ctx), errspkg.ErrServiceNotReady)
+	done := make(chan error, 1)
+	go func() { done <- svc.StartContext(ctx) }()
+	defer svc.Stop()
+	require.ErrorIs(t, svc.WaitReady(ctx), errspkg.ErrTransportDisconnected)
+	for _, state := range []struct{ publish, subscribe bool }{
+		{true, false}, {false, true}, {true, true}, {false, false}, {true, true},
+	} {
+		pub.connected.Store(state.publish)
+		sub.connected.Store(state.subscribe)
+		if state.publish && state.subscribe {
+			require.NoError(t, svc.Ready(ctx))
+			require.NoError(t, svc.WaitReady(ctx))
+		} else {
+			require.ErrorIs(t, svc.Ready(ctx), errspkg.ErrTransportDisconnected)
+			require.ErrorIs(t, svc.WaitReady(ctx), errspkg.ErrTransportDisconnected)
+		}
+	}
+	pub.connected.Store(false)
+	svc.Stop()
+	require.ErrorIs(t, svc.Ready(ctx), errspkg.ErrServiceStopped)
+	require.NoError(t, <-done)
 }

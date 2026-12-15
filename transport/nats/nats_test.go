@@ -3,6 +3,7 @@ package nats
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/ThreeDotsLabs/watermill"
@@ -135,3 +136,29 @@ func (m *mockSubscriber) Subscribe(ctx context.Context, topic string) (<-chan *m
 	return make(chan *message.Message), nil
 }
 func (m *mockSubscriber) Close() error { return nil }
+
+func TestCoreConnectionState(t *testing.T) {
+	endpoint := os.Getenv("PROTOFLOW_TEST_NATS_URL")
+	if endpoint == "" {
+		t.Skip("requires disposable NATS")
+	}
+	pair, err := Build(t.Context(), &mockConfig{natsURL: endpoint}, watermill.NopLogger{})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if pair.Publisher.(transport.ConnectionStatus).TransportConnected() {
+			_ = pair.Publisher.Close()
+		}
+		if pair.Subscriber.(transport.ConnectionStatus).TransportConnected() {
+			_ = pair.Subscriber.Close()
+		}
+	})
+	pub := pair.Publisher.(transport.ConnectionStatus)
+	sub := pair.Subscriber.(transport.ConnectionStatus)
+	require.True(t, pub.TransportConnected())
+	require.True(t, sub.TransportConnected())
+	require.NoError(t, pair.Publisher.Close())
+	require.False(t, pub.TransportConnected())
+	require.True(t, sub.TransportConnected(), "subscriber is a separate connection")
+	require.NoError(t, pair.Subscriber.Close())
+	require.False(t, sub.TransportConnected())
+}

@@ -17,6 +17,14 @@ type Transport struct {
 	Subscriber message.Subscriber
 }
 
+// ConnectionStatus is an optional capability for a publisher or subscriber.
+// TransportConnected must be safe to call concurrently with Publish, Subscribe
+// and Close. Return the locally known state without making a network request.
+// A false result marks the service temporarily unavailable, without stopping it.
+type ConnectionStatus interface {
+	TransportConnected() bool
+}
+
 // Builder is the function signature for creating a transport from config.
 // Each transport package should provide a Builder function that can be registered.
 type Builder func(ctx context.Context, cfg Config, logger watermill.LoggerAdapter) (Transport, error)

@@ -36,7 +36,7 @@ Keep existing interfaces implementable by downstream applications. A separate na
 3. **Preserve identity.** Keep the business key, CloudEvent ID, delivery UUID and request correlation ID distinct. Forward before acknowledging. Test the failure path when the target is down. Check a database transport because an existing delivery can still hold its UUID.
 4. **Assume duplicates.** A crash between a successful publish and an acknowledgement can redeliver the input. Make side effects idempotent and avoid sending the same event both directly and as a handler output.
 5. **Protect payloads.** Keep tokens, cookies, connection strings and full request bodies out of logs, fixtures, error text and forwarded headers. Limit metric labels to stable handler names and topics. Use an allowlist for outgoing metadata.
-6. **Keep tests isolated.** Use temporary directories, ephemeral loopback ports and unique topics. Never target a shared database or remove a stream you did not create. Run `scripts/test-brokers.sh` for changes that affect delivery, subscriptions or acknowledgment.
+6. **Keep tests isolated.** Use temporary directories, ephemeral loopback ports and unique topics. Never target a shared database or remove a stream you did not create. Run `scripts/test-brokers.sh` for changes that affect delivery, subscriptions or acknowledgment. For connection-aware transports, verify independent publisher and subscriber loss, temporary reconnection and permanent shutdown. A readiness check must not block or open a second connection.
 
 ## Submit a change
 

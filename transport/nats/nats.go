@@ -20,7 +20,27 @@ const TransportName = "nats"
 
 // PublisherFactory allows overriding the publisher creation for testing.
 var PublisherFactory = func(cfg nats.PublisherConfig, logger watermill.LoggerAdapter) (message.Publisher, error) {
-	return nats.NewPublisher(cfg, logger)
+	// Keep access to the actual connection for local readiness. Preserve
+	// Watermill's publisher defaults before using its connection constructor.
+	if cfg.Marshaler == nil {
+		cfg.Marshaler = &nats.NATSMarshaler{}
+	}
+	if cfg.SubjectCalculator == nil {
+		cfg.SubjectCalculator = nats.DefaultSubjectCalculator
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	conn, err := nc.Connect(cfg.URL, cfg.NatsOptions...)
+	if err != nil {
+		return nil, fmt.Errorf("connect Core NATS publisher: %w", err)
+	}
+	pub, err := nats.NewPublisherWithNatsConn(conn, cfg.GetPublisherPublishConfig(), logger)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return &corePublisher{Publisher: pub, conn: conn}, nil
 }
 
 // SubscriberFactory allows overriding the subscriber creation for testing.
@@ -35,6 +55,20 @@ var SubscriberFactory = func(cfg nats.SubscriberConfig, logger watermill.LoggerA
 		return nil, err
 	}
 	return &coreSubscriber{Subscriber: s, conn: conn}, nil
+}
+
+type corePublisher struct {
+	*nats.Publisher
+	conn *nc.Conn
+}
+
+// IsConnected also returns true for a draining connection, which can no
+// longer accept new subscriptions. Only CONNECTED is ready for work.
+func (p *corePublisher) TransportConnected() bool {
+	return p != nil && p.conn != nil && p.conn.Status() == nc.CONNECTED
+}
+func (s *coreSubscriber) TransportConnected() bool {
+	return s != nil && s.conn != nil && s.conn.Status() == nc.CONNECTED
 }
 
 // The publisher uses a different connection. A successful QueueSubscribe

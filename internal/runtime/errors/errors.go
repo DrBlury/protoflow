@@ -6,6 +6,7 @@ var (
 	ErrUnprocessable               = sterrors.New("protoflow: unprocessable message")
 	ErrSubscriptionLost            = sterrors.New("protoflow: subscription lost")
 	ErrServiceNotReady             = sterrors.New("protoflow: service is not ready")
+	ErrTransportDisconnected       = sterrors.New("protoflow: transport disconnected")
 	ErrServiceStopped              = sterrors.New("protoflow: service stopped")
 	ErrServiceStarted              = sterrors.New("protoflow: service already started")
 	ErrSubscriberRequired          = sterrors.New("protoflow: subscriber is required")

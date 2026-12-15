@@ -82,13 +82,14 @@ type (
 	Capabilities = transportpkg.Capabilities
 
 	// Modular transport types (new package structure)
-	TransportBuilder         = newtransport.Builder
-	TransportConfig          = newtransport.Config
-	TransportRegistry        = newtransport.Registry
-	TransportCapabilities    = newtransport.Capabilities
-	TransportDLQManager      = newtransport.DLQManager
-	TransportQueueIntrospect = newtransport.QueueIntrospector
-	TransportDelayedPub      = newtransport.DelayedPublisher
+	TransportBuilder          = newtransport.Builder
+	TransportConfig           = newtransport.Config
+	TransportRegistry         = newtransport.Registry
+	TransportCapabilities     = newtransport.Capabilities
+	TransportConnectionStatus = newtransport.ConnectionStatus
+	TransportDLQManager       = newtransport.DLQManager
+	TransportQueueIntrospect  = newtransport.QueueIntrospector
+	TransportDelayedPub       = newtransport.DelayedPublisher
 )
 
 var (
@@ -203,6 +204,7 @@ var (
 
 	ErrSubscriptionLost            = errspkg.ErrSubscriptionLost
 	ErrServiceNotReady             = errspkg.ErrServiceNotReady
+	ErrTransportDisconnected       = errspkg.ErrTransportDisconnected
 	ErrServiceStopped              = errspkg.ErrServiceStopped
 	ErrServiceStarted              = errspkg.ErrServiceStarted
 	ErrSubscriberRequired          = errspkg.ErrSubscriberRequired

@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"os"
 	"testing"
 
 	"github.com/ThreeDotsLabs/watermill/message"
@@ -123,4 +124,22 @@ func TestStopInterruptsBlockedDeliveryAndAck(t *testing.T) {
 			t.Fatal("did not stop delivery")
 		}
 	}
+}
+
+func TestJetStreamConnectionState(t *testing.T) {
+	var state transport.ConnectionStatus = &Transport{}
+	require.False(t, state.TransportConnected())
+	endpoint := os.Getenv("PROTOFLOW_TEST_NATS_URL")
+	if endpoint == "" {
+		t.Skip("requires disposable NATS")
+	}
+	conn, err := nats.Connect(endpoint)
+	require.NoError(t, err)
+	defer conn.Close()
+	client := &Transport{nc: conn, closedChan: make(chan struct{})}
+	require.True(t, client.TransportConnected())
+	conn.Close()
+	require.False(t, client.TransportConnected())
+	require.NoError(t, client.Close())
+	require.False(t, client.TransportConnected())
 }

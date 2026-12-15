@@ -5,11 +5,13 @@ import (
 	"errors"
 
 	errspkg "github.com/drblury/protoflow/internal/runtime/errors"
+	"github.com/drblury/protoflow/transport"
 )
 
 // Ready checks whether Start has established the handler subscriptions and
-// shutdown has not begun. Suitable for a readiness probe. This is a local
-// lifecycle check and does not contact the broker.
+// shutdown has not begun. If a transport reports a lost connection, Ready
+// returns ErrTransportDisconnected until it recovers. No broker round trip
+// is performed. Transports without ConnectionStatus report lifecycle only.
 func (s *Service) Ready(ctx context.Context) error {
 	if s == nil || s.router == nil {
 		return errspkg.ErrServiceRequired
@@ -18,12 +20,20 @@ func (s *Service) Ready(ctx context.Context) error {
 		return err
 	}
 	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-	if err := s.stoppedError(); err != nil {
-		return err
+	stopped := s.stoppedError()
+	s.lifecycleMu.Unlock()
+	if stopped != nil {
+		return stopped
 	}
 	select {
 	case <-s.Running():
+		// Never call a user-provided transport under the lifecycle lock.
+		if publisher, ok := s.publisher.(transport.ConnectionStatus); ok && !publisher.TransportConnected() {
+			return errspkg.ErrTransportDisconnected
+		}
+		if subscriber, ok := s.subscriber.(transport.ConnectionStatus); ok && !subscriber.TransportConnected() {
+			return errspkg.ErrTransportDisconnected
+		}
 		return nil
 	default:
 		return errspkg.ErrServiceNotReady
@@ -33,6 +43,8 @@ func (s *Service) Ready(ctx context.Context) error {
 // WaitReady waits for subscriptions, a startup failure, shutdown or ctx
 // cancellation. Start must run in another goroutine. Use a deadline and
 // always collect the return value of Start for the final shutdown result.
+// Once started, a known disconnection returns ErrTransportDisconnected
+// immediately. A subsequent call can succeed after automatic reconnect.
 func (s *Service) WaitReady(ctx context.Context) error {
 	if err := s.Ready(ctx); err != errspkg.ErrServiceNotReady {
 		return err

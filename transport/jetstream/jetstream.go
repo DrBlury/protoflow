@@ -443,6 +443,17 @@ func (t *Transport) topicToConsumer(topic string) string {
 	return "consumer_" + topic
 }
 
+// TransportConnected reports the locally known state of the shared
+// JetStream connection. Temporary disconnects do not end the service.
+func (t *Transport) TransportConnected() bool {
+	if t == nil {
+		return false
+	}
+	t.closedMu.RLock()
+	defer t.closedMu.RUnlock()
+	return !t.closed && t.nc != nil && t.nc.Status() == nats.CONNECTED
+}
+
 // Close closes the JetStream transport.
 func (t *Transport) Close() error {
 	t.closedMu.Lock()

@@ -192,7 +192,11 @@ if err != nil {
 | `Running()` | One-time signal that subscriptions succeeded. It stays closed after shutdown and can remain open on failed startup |
 | `Stop()` | Requests shutdown. Safe to repeat, including before startup |
 
-Use `errors.Is` to distinguish `ErrServiceNotReady`, `ErrServiceStopped` and the caller's context errors. A failed startup can expose the underlying cause through `WaitReady`. The result of `Start` also reports shutdown errors. Starting the same service twice or registering handlers while it is running returns `ErrServiceStarted`.
+Use `errors.Is` to distinguish `ErrServiceNotReady`, `ErrTransportDisconnected`, `ErrServiceStopped` and the caller's context errors. A failed startup can expose the underlying cause through `WaitReady`. The result of `Start` also reports shutdown errors. Starting the same service twice or registering handlers while it is running returns `ErrServiceStarted`.
+
+Core NATS and JetStream expose the client’s connection state. When either side is disconnected, `Ready` and an already-started `WaitReady` return `ErrTransportDisconnected` immediately. Keep the service running during a temporary outage. A later check succeeds when the clients reconnect. Hatch uses this signal to return HTTP 503 on `/readyz` while keeping `/healthz` available. The check is local. It cannot detect an outage before the client notices it, verify permissions or guarantee the next write.
+
+Other adapters report lifecycle readiness unless their publisher or subscriber implements `protoflow.TransportConnectionStatus`. Implement `TransportConnected() bool` using a concurrency-safe local state read. Avoid network calls in this method. Use separate, bounded probes when a remote round trip is required.
 
 All registered subscriptions must open before any handler processes a delivery. If an input closes unexpectedly, including just one branch of a multi-step workflow, the service stops. Check `errors.Is(err, protoflow.ErrSubscriptionLost)` on the worker result to distinguish this failure from intentional shutdown. The error identifies the affected handler and topic. Rebuild the service before restarting it.
 

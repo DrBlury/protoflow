@@ -70,7 +70,7 @@ if err := protoflow.RegisterProtoHandler(svc, protoflow.ProtoHandlerRegistration
 return svc.Start(ctx)
 ```
 
-For a combined API and worker, use `svc.StartContext(workerCtx)` in a goroutine when the host already handles process signals. Use `svc.WaitReady(startupCtx)` before publishing and `svc.Ready(ctx)` for a local readiness probe. Losing a subscription stops the service and returns `ErrSubscriptionLost`. [Lifecycle guidance](docs/configuration/README.md#service-lifecycle) covers startup failures and shutdown.
+For a combined API and worker, use `svc.StartContext(workerCtx)` in a goroutine when the host already handles process signals. Use `svc.WaitReady(startupCtx)` before publishing and `svc.Ready(ctx)` for a local readiness probe. Core NATS and JetStream report a temporary disconnection as `ErrTransportDisconnected` and recover readiness after reconnecting. Losing a subscription permanently stops the service and returns `ErrSubscriptionLost`. [Lifecycle guidance](docs/configuration/README.md#service-lifecycle) covers startup failures and shutdown.
 
 ### Publish from a request
 
