@@ -2,16 +2,15 @@ package jetstream
 
 import (
 	"context"
-	"time"
-
 	"os"
 	"testing"
+	"time"
 
+	"github.com/ThreeDotsLabs/watermill"
 	"github.com/ThreeDotsLabs/watermill/message"
 	"github.com/nats-io/nats.go"
-	"github.com/stretchr/testify/require"
-
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/drblury/protoflow/transport"
 )
@@ -142,4 +141,48 @@ func TestJetStreamConnectionState(t *testing.T) {
 	require.False(t, client.TransportConnected())
 	require.NoError(t, client.Close())
 	require.False(t, client.TransportConnected())
+}
+
+// A lost connection can briefly leave a pull with no responders even when
+// the consumer is still present. Reuse the same subscription after reconnect.
+func TestJetStreamPullSurvivesReconnect(t *testing.T) {
+	endpoint := os.Getenv("PROTOFLOW_TEST_NATS_URL")
+	if endpoint == "" {
+		t.Skip("requires disposable NATS")
+	}
+	stream := "PF_TEST_" + watermill.NewULID()
+	tr, err := New(Config{URL: endpoint, StreamName: stream}, watermill.NopLogger{})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, tr.Close()) }()
+	defer func() { require.NoError(t, tr.js.DeleteStream(stream)) }()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	const topic = "orders.priced"
+	output, err := tr.Subscribe(ctx, topic)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		info, err := tr.js.ConsumerInfo(stream, tr.topicToConsumer(topic))
+		return err == nil && info.NumWaiting > 0
+	}, 3*time.Second, 10*time.Millisecond)
+	require.NoError(t, tr.consumerLoss(ctx, topic, nats.ErrNoResponders))
+	require.NoError(t, tr.consumerLoss(ctx, topic, nats.ErrConsumerLeadershipChanged))
+
+	reconnected := tr.nc.StatusChanged(nats.CONNECTED)
+	require.NoError(t, tr.nc.ForceReconnect())
+	select {
+	case <-reconnected:
+	case <-ctx.Done():
+		t.Fatal("JetStream client did not reconnect")
+	}
+	require.True(t, tr.TransportConnected())
+	msg := message.NewMessage(watermill.NewULID(), []byte("after reconnect"))
+	require.NoError(t, tr.Publish(topic, msg))
+	select {
+	case got, ok := <-output:
+		require.True(t, ok, "temporary outage ended the subscription")
+		require.Equal(t, msg.UUID, got.UUID)
+		got.Ack()
+	case <-ctx.Done():
+		t.Fatal("durable stopped receiving after reconnect")
+	}
 }

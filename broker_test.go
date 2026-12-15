@@ -23,7 +23,7 @@ func TestBuiltinsAreAvailableOnImport(t *testing.T) {
 	}
 }
 
-// Run against a disposable NATS server. The JetStream test creates one
+// Run against a disposable NATS server. Each JetStream case creates a
 // uniquely named stream and removes only that stream when it finishes.
 func TestNATSBrokers(t *testing.T) {
 	endpoint := os.Getenv("PROTOFLOW_TEST_NATS_URL")
@@ -33,6 +33,9 @@ func TestNATSBrokers(t *testing.T) {
 	t.Run("core", func(t *testing.T) {
 		checkDelivery(t, &protoflow.Config{PubSubSystem: "nats", NATSURL: endpoint, NATSConsumerGroup: "workers"})
 	})
+	for _, scenario := range []string{"during_pull", "during_delivery", "with_stream"} {
+		t.Run("jetstream_deleted_"+scenario, func(t *testing.T) { checkDeletedDurable(t, endpoint, scenario) })
+	}
 	t.Run("jetstream", func(t *testing.T) {
 		nc, err := nats.Connect(endpoint)
 		require.NoError(t, err)
@@ -103,5 +106,87 @@ func checkDelivery(t *testing.T, cfg *protoflow.Config) {
 		require.NoError(t, err)
 	case <-ctx.Done():
 		t.Fatal("shutdown timeout")
+	}
+}
+
+// A deleted durable cannot resume after a reconnect. Cover both a broker
+// notification during a pending pull and a deletion between pull requests.
+func checkDeletedDurable(t *testing.T, endpoint, scenario string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	nc, err := nats.Connect(endpoint)
+	require.NoError(t, err)
+	defer nc.Close()
+	js, err := nc.JetStream()
+	require.NoError(t, err)
+	name := "PF_TEST_" + protoflow.NewEventID()
+	_, err = js.AddStream(&nats.StreamConfig{Name: name, Subjects: []string{name + ".>"}, Storage: nats.MemoryStorage})
+	require.NoError(t, err)
+	removed := false
+	defer func() {
+		if !removed {
+			require.NoError(t, js.DeleteStream(name))
+		}
+	}()
+	cfg := &protoflow.Config{PubSubSystem: "nats-jetstream", NATSURL: endpoint, NATSStreamName: name}
+	logger := protoflow.NewSlogServiceLogger(slog.New(slog.DiscardHandler))
+	svc, err := protoflow.TryNewService(cfg, logger, ctx, protoflow.ServiceDependencies{})
+	require.NoError(t, err)
+	defer svc.Stop()
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	err = protoflow.RegisterMessageHandler(svc, protoflow.MessageHandlerRegistration{
+		Name: "receipts", ConsumeQueue: "orders.priced",
+		Handler: func(m *message.Message) ([]*message.Message, error) {
+			entered <- struct{}{}
+			select {
+			case <-release:
+				return nil, nil
+			case <-m.Context().Done():
+				return nil, m.Context().Err()
+			}
+		},
+	})
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- svc.StartContext(ctx) }()
+	require.NoError(t, svc.WaitReady(ctx))
+	var durable string
+	for consumer := range js.ConsumerNames(name) {
+		durable = consumer
+	}
+	require.NotEmpty(t, durable)
+	if scenario != "during_pull" {
+		require.NoError(t, svc.PublishJSON(ctx, "orders.priced", true, nil))
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("handler did not receive message")
+		}
+	} else {
+		require.Eventually(t, func() bool {
+			info, err := js.ConsumerInfo(name, durable)
+			return err == nil && info.NumWaiting > 0
+		}, 3*time.Second, 10*time.Millisecond)
+	}
+	if scenario == "with_stream" {
+		require.NoError(t, js.DeleteStream(name))
+		removed = true
+		_, err = js.ConsumerInfo(name, durable)
+		require.ErrorIs(t, err, nats.ErrStreamNotFound)
+	} else {
+		require.NoError(t, js.DeleteConsumer(name, durable))
+		_, err = js.ConsumerInfo(name, durable)
+		require.ErrorIs(t, err, nats.ErrConsumerNotFound)
+	}
+	close(release)
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, protoflow.ErrSubscriptionLost)
+		require.ErrorContains(t, err, "orders.priced")
+		require.ErrorIs(t, svc.Ready(ctx), protoflow.ErrSubscriptionLost)
+		require.ErrorIs(t, svc.PublishJSON(ctx, "orders.priced", false, nil), protoflow.ErrServiceStopped)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("service kept running with deleted consumer, Ready returned %v", svc.Ready(ctx))
 	}
 }

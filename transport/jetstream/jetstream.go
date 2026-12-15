@@ -298,18 +298,9 @@ func (t *Transport) fetchMessages(ctx context.Context, sub *nats.Subscription, o
 		msgs, err := sub.Fetch(1, nats.Context(wait))
 		cancel()
 		if err != nil {
-			if t.shouldStop(ctx) || errors.Is(err, nats.ErrBadSubscription) || errors.Is(err, nats.ErrConnectionClosed) {
+			if !t.retryFetch(ctx, topic, err) {
+				// Closing output signals ErrSubscriptionLost unless shutdown was requested.
 				return
-			}
-			if !errors.Is(err, nats.ErrTimeout) && !errors.Is(err, context.DeadlineExceeded) {
-				t.handleFetchError(err, topic)
-				select {
-				case <-ctx.Done():
-					return
-				case <-t.closedChan:
-					return
-				case <-time.After(250 * time.Millisecond):
-				}
 			}
 			continue
 		}
@@ -323,6 +314,45 @@ func (t *Transport) fetchMessages(ctx context.Context, sub *nats.Subscription, o
 			}
 		}
 	}
+}
+
+// A pull timing out on an idle subscription is normal. Back off on transient
+// broker errors and let cancellation interrupt the wait.
+func (t *Transport) retryFetch(ctx context.Context, topic string, err error) bool {
+	if t.shouldStop(ctx) || errors.Is(err, nats.ErrBadSubscription) || errors.Is(err, nats.ErrConnectionClosed) {
+		return false
+	}
+	if errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if lost := t.consumerLoss(ctx, topic, err); lost != nil {
+		t.handleFetchError(lost, topic)
+		return false
+	}
+	t.handleFetchError(err, topic)
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.closedChan:
+		return false
+	case <-time.After(250 * time.Millisecond):
+		return true
+	}
+}
+
+// A pending pull gets ErrConsumerDeleted. Between pulls a removed durable
+// can look like an ordinary failover. Only stop after an explicit broker
+// response confirms the consumer or its parent stream has disappeared.
+func (t *Transport) consumerLoss(ctx context.Context, topic string, err error) error {
+	if errors.Is(err, nats.ErrNoResponders) && t.TransportConnected() {
+		probe, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		_, err = t.js.ConsumerInfo(t.config.StreamName, t.topicToConsumer(topic), nats.Context(probe))
+	}
+	if errors.Is(err, nats.ErrConsumerDeleted) || errors.Is(err, nats.ErrConsumerNotFound) || errors.Is(err, nats.ErrStreamNotFound) {
+		return err
+	}
+	return nil
 }
 
 // shouldStop checks if the fetch loop should terminate.

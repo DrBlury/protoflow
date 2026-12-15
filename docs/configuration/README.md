@@ -200,6 +200,8 @@ Other adapters report lifecycle readiness unless their publisher or subscriber i
 
 All registered subscriptions must open before any handler processes a delivery. If an input closes unexpectedly, including just one branch of a multi-step workflow, the service stops. Check `errors.Is(err, protoflow.ErrSubscriptionLost)` on the worker result to distinguish this failure from intentional shutdown. The error identifies the affected handler and topic. Rebuild the service before restarting it.
 
+JetStream reports a deleted durable or stream as `ErrSubscriptionLost`. If a pull has no responders, the fetch loop makes a bounded consumer lookup to confirm deletion. Transient disconnects and leadership changes remain retryable. Check retention before restarting because a replacement durable can replay earlier messages.
+
 For a host-managed shutdown, mark the API unavailable first. Drain outstanding requests with a bounded HTTP shutdown while the worker context remains live. Then cancel the worker context or call `Stop()` and collect the worker result before releasing dependencies. A custom subscriber should stop forwarding and close its output when its subscription context is cancelled. Always check individual publish errors. A ready local process can still lose its broker connection.
 
 ## Common Configuration
