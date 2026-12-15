@@ -25,6 +25,14 @@ In a second terminal in `warehouse`, run `hatch exercise --scope night-shift`. T
 
 To exercise JetStream and PostgreSQL instead, start a fresh service with `hatch init depot --scenario inventory --profile backend --up`. Run the same exercise inside `depot` and stop its containers with `hatch down`. Check the generated `CASE.md` for the data model, limits and failure cases.
 
+## Verify an exercise after restart
+
+The ordinary `History`, `Lookup` and `Submit` results contain no payload, key or digest. For a trusted verification tool, `HistoryWithDigest(ctx, scope, after, limit)` adds `command_sha256` to each operation. It reads the stored JSON, so there is no database migration. Like `History`, pass the last sequence as `after`, starting at zero, with a page size between 1 and 100.
+
+Compare the returned digest with `journal.CommandDigest(command)` for the typed input you expected. Object field order and whitespace do not matter. Array order and the exact numeric representation do. Hatch uses this check to catch an edited fixture, even if the new command would have produced the same rejection. A receipt and a final snapshot alone cannot establish that the submitted payload was the one you intended.
+
+Restrict this endpoint to authorized readers. A digest lets someone test guesses about the original data. It cannot prove authenticity or protect against an attacker who can rewrite the journal.
+
 ## Wire a service
 
 Choose the business entity that needs ordering. Two reservations for the same warehouse share a scope, while another warehouse can progress independently. Resolve permissions before using a scope from the URL.

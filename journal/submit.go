@@ -128,31 +128,6 @@ func (j *Journal[C, S]) Snapshot(ctx context.Context, scope string) (Snapshot[S]
 	return s, nil
 }
 
-// History returns up to limit decisions and pending commands in acceptance
-// order after a sequence cursor. An empty scope returns an empty page.
-func (j *Journal[C, S]) History(ctx context.Context, scope string, after int64, limit int) ([]Operation, error) {
-	if !scopePattern.MatchString(scope) {
-		return nil, ErrInvalid
-	}
-	if after < 0 || limit < 1 || limit > 100 {
-		return nil, errors.New("use a non-negative cursor and a limit between 1 and 100")
-	}
-	rows, err := j.db.QueryContext(ctx, j.bind(`SELECT `+columns+` FROM protoflow_commands WHERE topic=? AND scope=? AND position>? ORDER BY position LIMIT ?`), j.cfg.Topic, scope, after, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	page := make([]Operation, 0, limit)
-	for rows.Next() {
-		op, err := scan(rows)
-		if err != nil {
-			return nil, err
-		}
-		page = append(page, op)
-	}
-	return page, rows.Err()
-}
-
 // Reject non-round-tripping values before admitting a head command that
 // the worker could never match. In particular, decoding JSON through any
 // can silently round integers above 2^53.
