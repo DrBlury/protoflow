@@ -1,35 +1,32 @@
-# Protoflow
+# ![Protoflow](assets/banner.jpg)
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/drblury/protoflow.svg)](https://pkg.go.dev/github.com/drblury/protoflow)
-[![Go Report Card](https://goreportcard.com/badge/github.com/drblury/protoflow)](https://goreportcard.com/report/github.com/drblury/protoflow)
 [![CI](https://github.com/DrBlury/protoflow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DrBlury/protoflow/actions/workflows/ci.yml)
 [![Coverage](https://codecov.io/gh/DrBlury/protoflow/branch/main/graph/badge.svg)](https://codecov.io/gh/DrBlury/protoflow)
 [![Latest Tag](https://img.shields.io/github/v/tag/DrBlury/protoflow?sort=semver&label=latest%20tag)](https://github.com/DrBlury/protoflow/tags)
 [![License](https://img.shields.io/github/license/DrBlury/protoflow)](LICENSE)
 
-**Stop writing plumbing. Start shipping features.**
+**Write a typed Go handler for a message and choose how it travels.** Protoflow connects Protobuf and JSON handlers to [Watermill](https://watermill.io/) and manages the router, publishers and subscribers.
 
-Protoflow is a productivity layer for [Watermill](https://watermill.io/) that simplifies event-driven architecture. It manages routers, publishers, subscribers, and middleware so you can focus on your domain logic.
+[Quick start](#quick-start) · [Transports](#supported-transports) · [Middleware](#default-middleware-stack) · [Examples](#examples)
 
-Whether you are using Protobufs or JSON, Protoflow provides a type-safe, production-ready foundation for Kafka, RabbitMQ, AWS SNS/SQS, NATS, HTTP, and Go Channels.
+## Follow an order event
 
-## Feature Highlights
+| Stage | What happens |
+| --- | --- |
+| Subscribe | Bind `orders.created` to a handler for `*models.OrderCreated`. Start with an in-memory channel to try it locally. |
+| Process | Read the decoded message from `evt.Payload`. Use the event logger to record the order ID and OpenTelemetry to trace the call. |
+| Recover | Retry transient failures with exponential backoff. Route exhausted messages to `orders.poison` for inspection. |
 
-- **Type-Safe Handlers**: Generic `RegisterProtoHandler` and `RegisterJSONHandler` helpers keep your code clean.
-- **7 Built-in Transports**: Kafka, RabbitMQ, AWS SNS/SQS, NATS, HTTP, File I/O, and Go Channels - switch with a single config change.
-- **Batteries Included**: Default middleware stack with correlation IDs, structured logging, protobuf validation, outbox pattern, OpenTelemetry tracing, Prometheus metrics, retries with exponential backoff, poison queues, and panic recovery.
-- **Pluggable Logging**: Bring your own logger (slog, logrus, zerolog) via `ServiceLogger` abstraction.
-- **Safe Configuration**: Built-in validation with credential redaction in logs.
-- **Graceful Lifecycle**: Clean shutdown of HTTP servers and message routers.
-- **Extensible**: Custom transport factories, middleware, validators, and outbox stores.
+Use [Hatch](https://github.com/DrBlury/hatch) to scaffold a service, or add Protoflow to an existing Go module below.
 
 ## Quick Start
 
-1. **Install**: `go get github.com/drblury/protoflow` (Go 1.23+).
+1. **Install**: `go get github.com/drblury/protoflow` (Go 1.25.4+).
 2. **Configure**: Set up `protoflow.Config`.
 3. **Launch**: Create a `Service`, register your handlers, and `Start`.
 
-\`\`\`go
+```go
 // 1. Configure your transport (Kafka, RabbitMQ, AWS, NATS, HTTP, IO, Channel)
 cfg := &protoflow.Config{
     PubSubSystem: "channel", // Use in-memory channel for testing
@@ -52,7 +49,7 @@ must(protoflow.RegisterProtoHandler(svc, protoflow.ProtoHandlerRegistration[*mod
 
 // 4. Start the service
 go func() { _ = svc.Start(ctx) }()
-\`\`\`
+```
 
 Want to emit events? Need metadata handling? Check out the [Handlers Guide](docs/handlers/README.md).
 
@@ -87,24 +84,24 @@ Want to emit events? Need metadata handling? Check out the [Handlers Guide](docs
 - **`protoflow.NewSlogServiceLogger`**: Adapts `log/slog` (standard library).
 - **`protoflow.NewEntryServiceLogger`**: Adapts structured loggers (logrus, zerolog) via `EntryLoggerAdapter[T]`.
 
-\`\`\`go
+```go
 svc := protoflow.NewService(cfg,
     protoflow.NewEntryServiceLogger(myLogrusEntry),
     ctx,
     protoflow.ServiceDependencies{},
 )
-\`\`\`
+```
 
 ## Error Handling
 
 Protoflow provides `TryNewService` for error-returning service creation:
 
-\`\`\`go
+```go
 svc, err := protoflow.TryNewService(cfg, logger, ctx, deps)
 if err != nil {
     // Handle protoflow.ConfigValidationError, etc.
 }
-\`\`\`
+```
 
 ## Documentation
 
