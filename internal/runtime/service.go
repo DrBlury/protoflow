@@ -69,6 +69,9 @@ type Service struct {
 	handlerPrototypes map[string]func() proto.Message
 	protoRegistryMu   sync.RWMutex
 
+	subscriptions  []*subscription
+	subscriptionWG sync.WaitGroup
+
 	handlers   []*HandlerInfo
 	handlersMu sync.RWMutex
 
@@ -169,8 +172,19 @@ func (s *Service) Running() <-chan struct{} { return s.router.Running() }
 // Start binds the registered HTTP listeners and runs the router until the
 // context is cancelled, Stop is called, or the process receives SIGINT/SIGTERM.
 // A service can be started once. Start waits for shutdown before returning.
-func (s *Service) Start(parent context.Context) (result error) {
+func (s *Service) Start(parent context.Context) error {
 	ctx, cancel := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	return s.StartContext(ctx)
+}
+
+// StartContext runs the service without registering process signal handlers.
+// Hosts that coordinate HTTP and worker shutdown can drain the HTTP server
+// before cancelling parent or calling Stop. Like Start, it blocks until all
+// handlers finish and transport resources have been released.
+func (s *Service) StartContext(parent context.Context) (result error) {
+	ctx, fail := context.WithCancelCause(parent)
+	cancel := func() { fail(nil) }
 	defer cancel()
 	s.lifecycleMu.Lock()
 	if err := s.registrationError(); err != nil {
@@ -180,14 +194,22 @@ func (s *Service) Start(parent context.Context) (result error) {
 	s.httpCtx, s.httpCancel = ctx, cancel
 	s.lifecycleMu.Unlock()
 	defer func() {
+		cause := context.Cause(ctx)
+		if cause != nil && cause != context.Canceled && cause != context.DeadlineExceeded && !errors.Is(result, cause) {
+			result = errors.Join(result, cause)
+		}
 		s.stop(result)
+		s.subscriptionWG.Wait()
 		result = errors.Join(result, s.releaseTransport())
 	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	s.StartWebUIServer()
-	if err := s.startHTTPServers(ctx); err != nil {
+	if err := s.startHTTPServers(ctx, fail); err != nil {
+		return err
+	}
+	if err := s.openSubscriptions(ctx, fail); err != nil {
 		return err
 	}
 	return s.runRouter(ctx)
@@ -327,7 +349,7 @@ func (s *Service) RegisterHTTPHandler(port int, pattern string, handler http.Han
 	mux.Handle(pattern, handler)
 }
 
-func (s *Service) startHTTPServers(ctx context.Context) error {
+func (s *Service) startHTTPServers(ctx context.Context, fail context.CancelCauseFunc) error {
 	s.httpServersMu.Lock()
 	defer s.httpServersMu.Unlock()
 	// Bind the entire set before launching goroutines. If any address is
@@ -359,7 +381,7 @@ func (s *Service) startHTTPServers(ctx context.Context) error {
 		go func() {
 			if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				s.Logger.Error("HTTP server stopped", err, loggingpkg.LogFields{"address": server.Addr})
-				s.httpCancel()
+				fail(fmt.Errorf("protoflow: serve %s: %w", server.Addr, err))
 			}
 		}()
 	}

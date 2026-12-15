@@ -6,7 +6,9 @@
 // Create a service with TryNewService. Register all handlers before calling
 // Service.Start. For an HTTP API that also publishes events, start the worker
 // in another goroutine and call Service.WaitReady with a deadline. Use
-// Service.Ready for a local readiness probe. Request shutdown with Service.Stop
+// Service.Ready for a local readiness probe. Use Service.StartContext when
+// the host owns process signals. A lost subscription stops the service with
+// ErrSubscriptionLost. Request shutdown with Service.Stop
 // or cancel the parent context, then collect the result of Service.Start.
 //
 // # Request correlation

@@ -67,7 +67,7 @@ func (s *Service) stoppedError() error {
 		return errspkg.ErrServiceStopped
 	}
 	if s.httpCtx != nil && s.httpCtx.Err() != nil {
-		return errors.Join(errspkg.ErrServiceStopped, s.httpCtx.Err())
+		return errors.Join(errspkg.ErrServiceStopped, context.Cause(s.httpCtx))
 	}
 	return nil
 }

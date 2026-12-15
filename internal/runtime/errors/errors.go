@@ -4,6 +4,7 @@ import sterrors "errors"
 
 var (
 	ErrUnprocessable               = sterrors.New("protoflow: unprocessable message")
+	ErrSubscriptionLost            = sterrors.New("protoflow: subscription lost")
 	ErrServiceNotReady             = sterrors.New("protoflow: service is not ready")
 	ErrServiceStopped              = sterrors.New("protoflow: service stopped")
 	ErrServiceStarted              = sterrors.New("protoflow: service already started")

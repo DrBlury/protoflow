@@ -119,7 +119,7 @@ func (s *Service) addHandler(cfg handlerRegistration) error {
 	s.router.AddHandler(
 		cfg.Name,
 		cfg.ConsumeQueue,
-		cfg.Subscriber,
+		s.registerSubscription(cfg),
 		cfg.PublishQueue,
 		cfg.Publisher,
 		cfg.Handler,

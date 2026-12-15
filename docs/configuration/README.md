@@ -169,7 +169,7 @@ Set `PostgresURL` to a PostgreSQL connection string. Protoflow creates its queue
 
 Use `TryNewService` for configuration, transport and middleware construction errors. The HTTP message transport binds during construction. Register handlers, HTTP routes and middleware before `Start`. Check every registration error. Handler names must be unique. Dispose of an unused service with `Stop` if registration fails.
 
-For a dedicated worker, return `svc.Start(ctx)`. For a service that also publishes or serves HTTP, run `Start` in a separate goroutine. The [standalone example](../../examples/simple/main.go) demonstrates the full startup and shutdown path.
+For a dedicated worker, return `svc.Start(ctx)`. This method handles SIGINT and SIGTERM. If the application manages its own signals, run `svc.StartContext(workerCtx)` instead. It uses only context cancellation and `Stop()` to request shutdown. For a service that also publishes or serves HTTP, run the worker in a separate goroutine. The [standalone example](../../examples/simple/main.go) demonstrates the full startup and shutdown path.
 
 ```go
 done := make(chan error, 1)
@@ -194,7 +194,9 @@ if err != nil {
 
 Use `errors.Is` to distinguish `ErrServiceNotReady`, `ErrServiceStopped` and the caller's context errors. A failed startup can expose the underlying cause through `WaitReady`. The result of `Start` also reports shutdown errors. Starting the same service twice or registering handlers while it is running returns `ErrServiceStarted`.
 
-Cancel the context or call `Stop()`, then collect `Start`'s result before releasing dependencies. A custom subscriber should stop forwarding and close its output when its subscription context is cancelled. Always check individual publish errors. A ready local process can still lose its broker connection.
+All registered subscriptions must open before any handler processes a delivery. If an input closes unexpectedly, including just one branch of a multi-step workflow, the service stops. Check `errors.Is(err, protoflow.ErrSubscriptionLost)` on the worker result to distinguish this failure from intentional shutdown. The error identifies the affected handler and topic. Rebuild the service before restarting it.
+
+For a host-managed shutdown, mark the API unavailable first. Drain outstanding requests with a bounded HTTP shutdown while the worker context remains live. Then cancel the worker context or call `Stop()` and collect the worker result before releasing dependencies. A custom subscriber should stop forwarding and close its output when its subscription context is cancelled. Always check individual publish errors. A ready local process can still lose its broker connection.
 
 ## Common Configuration
 

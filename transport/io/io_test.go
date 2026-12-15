@@ -225,3 +225,10 @@ func (m *mockConfig) GetAWSAccountID() string       { return "" }
 func (m *mockConfig) GetAWSAccessKeyID() string     { return "" }
 func (m *mockConfig) GetAWSSecretAccessKey() string { return "" }
 func (m *mockConfig) GetAWSEndpoint() string        { return "" }
+
+func TestSubscribeReportsMissingParentAtStartup(t *testing.T) {
+	sub := &Subscriber{filePath: filepath.Join(t.TempDir(), "missing", "events.jsonl")}
+	stream, err := sub.Subscribe(t.Context(), "orders")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Nil(t, stream)
+}

@@ -129,16 +129,13 @@ type Subscriber struct {
 
 // Subscribe subscribes to messages from the file.
 func (s *Subscriber) Subscribe(ctx context.Context, topic string) (<-chan *message.Message, error) {
+	f, err := os.OpenFile(s.filePath, os.O_RDONLY|os.O_CREATE, 0600)
+	if err != nil {
+		return nil, err
+	}
 	out := make(chan *message.Message)
-
 	go func() {
 		defer close(out)
-
-		f, err := os.OpenFile(s.filePath, os.O_RDONLY|os.O_CREATE, 0600)
-		if err != nil {
-			s.logger.Error("Failed to open file", err, nil)
-			return
-		}
 		defer f.Close()
 
 		var lastPos int64

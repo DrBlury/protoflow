@@ -45,8 +45,15 @@ func (s *Service) ownTransport(t transportpkg.Transport) {
 
 func (s *Service) releaseTransport() error {
 	var err error
+	// A handler-specific subscriber can have opened before another one
+	// failed. The router never ran in that case, so close it here as well.
+	for _, sub := range s.subscriptions {
+		if _, shared := sub.source.(ownedSubscriber); !shared {
+			err = errors.Join(err, sub.Close())
+		}
+	}
 	if s.closeSubscriber != nil {
-		err = s.closeSubscriber()
+		err = errors.Join(err, s.closeSubscriber())
 	}
 	if s.closePublisher != nil {
 		err = errors.Join(err, s.closePublisher())

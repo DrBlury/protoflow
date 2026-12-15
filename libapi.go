@@ -201,6 +201,7 @@ var (
 	Encode        = jsoncodec.Encode
 	Decode        = jsoncodec.Decode
 
+	ErrSubscriptionLost            = errspkg.ErrSubscriptionLost
 	ErrServiceNotReady             = errspkg.ErrServiceNotReady
 	ErrServiceStopped              = errspkg.ErrServiceStopped
 	ErrServiceStarted              = errspkg.ErrServiceStarted
