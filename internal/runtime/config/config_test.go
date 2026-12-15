@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -31,9 +32,9 @@ func TestConfigStringRedaction(t *testing.T) {
 
 func TestConfigStringRedactsURLCredentials(t *testing.T) {
 	cfg := Config{
-		RabbitMQURL: "amqp://user:secret-password@localhost:5672/",
-		NATSURL:     "nats://admin:nats-secret@localhost:4222",
-		PostgresURL: "postgres://dbuser:dbpass@localhost:5432/mydb",
+		RabbitMQURL: "amqp://" + url.UserPassword("user", "secret-password").String() + "@localhost:5672/",
+		NATSURL:     "nats://" + url.UserPassword("admin", "nats-secret").String() + "@localhost:4222",
+		PostgresURL: "postgres://" + url.UserPassword("dbuser", "dbpass").String() + "@localhost:5432/mydb",
 	}
 
 	str := cfg.String()
@@ -246,7 +247,7 @@ func TestRedactURLCredentials(t *testing.T) {
 		},
 		{
 			name:             "URL with credentials",
-			input:            "amqp://user:password@localhost:5672/",
+			input:            "amqp://" + url.UserPassword("user", "password").String() + "@localhost:5672/",
 			shouldContain:    "REDACTED",
 			shouldNotContain: "password",
 		},

@@ -23,16 +23,16 @@ tasks:
     deps:
       - gen-buf
     summary: |
-      Builds a Go {{.src_dir}} workspace inside a Go 1.25 container, installs golangci-lint v2.6.2 with the same toolchain, and executes the linter so the binary matches the module's target version.
+      Builds a Go {{.src_dir}} workspace inside a Go 1.26 container, installs golangci-lint v2.11.3 with the same toolchain, and executes the linter so the binary matches the module's target version.
     cmds:
       - |
         set -euo pipefail
-        echo "Linting Go sources under {{.src_dir}} with Go 1.25"
-        docker run --rm -v "$(pwd)/{{.src_dir}}:/workspace" -w /workspace golang:1.25.1 bash -c '
+        echo "Linting Go sources under {{.src_dir}} with Go 1.26"
+        docker run --rm -v "$(pwd)/{{.src_dir}}:/workspace" -w /workspace golang:1.26.12 bash -c '
           set -euo pipefail
           export PATH=$PATH:/usr/local/go/bin
           mkdir -p /tmp/bin
-          GOBIN=/tmp/bin go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.6.2
+          GOBIN=/tmp/bin go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.3
           export PATH="/tmp/bin:$PATH"
           golangci-lint run ./...
         '

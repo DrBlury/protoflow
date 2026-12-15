@@ -79,7 +79,7 @@ func jsonPrototypeFactory[T any]() (func() T, error) {
 	if typ == nil {
 		return nil, errspkg.ErrConsumeMessageTypeRequired
 	}
-	if typ.Kind() != reflect.Ptr {
+	if typ.Kind() != reflect.Pointer {
 		return nil, errspkg.ErrConsumeMessagePointerNeeded
 	}
 	elem := typ.Elem()

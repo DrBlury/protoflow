@@ -6,9 +6,10 @@
 // - Automatic retry with exponential backoff
 // - SKIP LOCKED for efficient concurrent consumers
 //
-// Start PostgreSQL:
+// Start PostgreSQL and set PGPASSWORD for the local client:
 //
-//	docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=protoflow postgres:16
+//	export PGPASSWORD="$(openssl rand -hex 16)"
+//	docker run -d -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD="$PGPASSWORD" -e POSTGRES_DB=protoflow postgres:16
 package main
 
 import (
@@ -32,7 +33,7 @@ func main() {
 	// Get PostgreSQL URL from environment or use default
 	postgresURL := os.Getenv("POSTGRES_URL")
 	if postgresURL == "" {
-		postgresURL = "postgres://postgres:postgres@localhost:5432/protoflow?sslmode=disable"
+		postgresURL = "postgres://postgres@localhost:5432/protoflow?sslmode=disable"
 	}
 
 	// PostgreSQL configuration - messages persist to a PostgreSQL database

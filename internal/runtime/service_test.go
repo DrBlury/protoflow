@@ -125,7 +125,7 @@ func TestNewServiceConfiguresRabbitMQ(t *testing.T) {
 	connCalls := 0
 	rabbitmqtransport.ConnectionFactory = func(config amqp.ConnectionConfig, _ watermill.LoggerAdapter) (*amqp.ConnectionWrapper, error) {
 		connCalls++
-		if config.AmqpURI != "amqp://guest:guest@localhost" {
+		if config.AmqpURI != "amqp://localhost" {
 			t.Fatalf("unexpected amqp uri: %s", config.AmqpURI)
 		}
 		return &amqp.ConnectionWrapper{}, nil
@@ -148,7 +148,7 @@ func TestNewServiceConfiguresRabbitMQ(t *testing.T) {
 
 	cfg := &configpkg.Config{
 		PubSubSystem: "rabbitmq",
-		RabbitMQURL:  "amqp://guest:guest@localhost",
+		RabbitMQURL:  "amqp://localhost",
 		PoisonQueue:  "poison",
 	}
 	svc := NewService(cfg, newTestLogger(), context.Background(), ServiceDependencies{})

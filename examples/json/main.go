@@ -26,9 +26,13 @@ func main() {
 	baseLogger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	logger := protoflow.NewSlogServiceLogger(baseLogger)
 
+	broker := os.Getenv("RABBITMQ_URL")
+	if broker == "" {
+		broker = "amqp://localhost"
+	}
 	cfg := &protoflow.Config{
 		PubSubSystem: "rabbitmq",
-		RabbitMQURL:  "amqp://guest:guest@localhost",
+		RabbitMQURL:  broker,
 		PoisonQueue:  "orders.poison",
 	}
 

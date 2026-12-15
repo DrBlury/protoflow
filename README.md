@@ -22,7 +22,7 @@ Use [Hatch](https://github.com/DrBlury/hatch) to scaffold a service, or add Prot
 
 ## Quick Start
 
-1. **Install**: `go get github.com/drblury/protoflow` (Go 1.25.4+).
+1. **Install**: `go get github.com/drblury/protoflow` (Go 1.26.0+).
 2. **Configure**: Set up `protoflow.Config`.
 3. **Launch**: Create a `Service`, register your handlers, and `Start`.
 

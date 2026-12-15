@@ -6,9 +6,9 @@ inputs:
     required: false
     default: .
   lint_version:
-    description: golangci-lint version to install (e.g., v2.6.2)
+    description: golangci-lint version to install (e.g., v2.11.3)
     required: false
-    default: v2.6.2
+    default: v2.11.3
 runs:
   using: composite
   steps:

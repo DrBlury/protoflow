@@ -51,7 +51,7 @@ func TestBuild(t *testing.T) {
 		mockSub := &mockSubscriber{}
 
 		ConnectionFactory = func(cfg amqp.ConnectionConfig, logger watermill.LoggerAdapter) (*amqp.ConnectionWrapper, error) {
-			assert.Equal(t, "amqp://guest:guest@localhost:5672/", cfg.AmqpURI)
+			assert.Equal(t, "amqp://localhost:5672/", cfg.AmqpURI)
 			return mockConn, nil
 		}
 		PublisherFactory = func(cfg amqp.Config, logger watermill.LoggerAdapter, conn *amqp.ConnectionWrapper) (message.Publisher, error) {
@@ -61,7 +61,7 @@ func TestBuild(t *testing.T) {
 			return mockSub, nil
 		}
 
-		cfg := &mockConfig{rabbitmqURL: "amqp://guest:guest@localhost:5672/"}
+		cfg := &mockConfig{rabbitmqURL: "amqp://localhost:5672/"}
 		tr, err := Build(context.Background(), cfg, watermill.NopLogger{})
 
 		require.NoError(t, err)

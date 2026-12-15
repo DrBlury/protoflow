@@ -153,7 +153,7 @@ func EnsureProtoPrototype[T proto.Message](candidate T) (T, error) {
 	if typ == nil {
 		return zero, errspkg.ErrConsumeMessageTypeRequired
 	}
-	if typ.Kind() != reflect.Ptr {
+	if typ.Kind() != reflect.Pointer {
 		return zero, errspkg.ErrConsumeMessagePointerNeeded
 	}
 
@@ -195,7 +195,7 @@ func isNilProto[T proto.Message](prototype T) bool {
 
 	val := reflect.ValueOf(msg)
 	switch val.Kind() {
-	case reflect.Interface, reflect.Ptr, reflect.Slice, reflect.Map, reflect.Func:
+	case reflect.Interface, reflect.Pointer, reflect.Slice, reflect.Map, reflect.Func:
 		return val.IsNil()
 	default:
 		return false
