@@ -218,9 +218,11 @@ For a host-managed shutdown, mark the API unavailable first. Drain outstanding r
 | `MetricsPort` | Port for `/metrics` endpoint |
 | `WebUIEnabled` | Enable handler introspection API |
 | `WebUIPort` | Port for WebUI API (default: 8081) |
-| `WebUICORSAllowedOrigins` | Allowed origins for CORS (e.g., `["*"]` or `["https://example.com"]`) |
+| `OperationsToken` | Optional dedicated 32–256 character bearer token for [event traces and SQL dead-letter replay](../operations.md). Requires `WebUIEnabled`. |
+| `OperationsReadToken` | Optional distinct token for read-only inspection. Set it alone to disable all replay access. It follows the same format as `OperationsToken`. |
+| `WebUICORSAllowedOrigins` | Allowed origins for the public handler summary (e.g., `["*"]` or `["https://example.com"]`) |
 
-The metrics and handler endpoints have no built-in authentication. Set `HTTPBindHost: "127.0.0.1"` for private development. `WebUIEnabled` exposes the read-only `/api/handlers` endpoint.
+The metrics and handler endpoints have no built-in authentication. Set `HTTPBindHost: "127.0.0.1"` for private development. `WebUIEnabled` exposes the read-only `/api/handlers` endpoint. Supply `ServiceDependencies.Dashboard` to mount a page at `/`. The operations routes require a separate token and same-origin browser requests.
 
 CloudEvents preserve the event ID across retries. `RegisterCloudEventsHandler` accepts a display name and a positive `MaxAttempts` override. The default is three total attempts, including the first delivery. Size the retry budget to cover the intended attempts. Failed events are forwarded to `<event-type>.dead` with their original type and source. If forwarding fails, the router gets an error. Broker redelivery depends on the selected transport. SQLite, PostgreSQL and JetStream support the `PublishEventAfter` delay field.
 

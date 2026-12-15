@@ -88,6 +88,11 @@ type Config struct {
 
 	// WebUI configuration.
 	WebUIEnabled bool
+	// OperationsToken enables protected event traces and scoped DLQ operations.
+	// Use a dedicated random 32–256 byte visible ASCII bearer token.
+	OperationsToken string `json:"-" yaml:"-"`
+	// OperationsReadToken independently enables read-only operator access.
+	OperationsReadToken string `json:"-" yaml:"-"`
 	// WebUIPort is the port where the WebUI API will be exposed. Defaults to 8081.
 	WebUIPort int
 	// WebUICORSAllowedOrigins specifies allowed origins for CORS. Use "*" for development
@@ -127,6 +132,12 @@ func (c *Config) GetAWSEndpoint() string        { return c.AWSEndpoint }
 func (c Config) String() string {
 	// Create a copy to avoid modifying the original
 	copy := c
+	if copy.OperationsToken != "" {
+		copy.OperationsToken = "***REDACTED***"
+	}
+	if copy.OperationsReadToken != "" {
+		copy.OperationsReadToken = "***REDACTED***"
+	}
 	if copy.AWSSecretAccessKey != "" {
 		copy.AWSSecretAccessKey = "***REDACTED***"
 	}
@@ -149,6 +160,9 @@ func (c Config) String() string {
 	type configAlias Config
 	return fmt.Sprintf("%+v", configAlias(copy))
 }
+
+// GoString applies the same redaction to %#v debug formatting.
+func (c Config) GoString() string { return c.String() }
 
 // LogValue also protects structured slog handlers, which otherwise serialize
 // exported fields without consulting String.
@@ -190,6 +204,7 @@ func (c *Config) Validate() error {
 	errs = append(errs, c.validateTransport()...)
 	errs = append(errs, c.validateRetry()...)
 	errs = append(errs, c.validatePorts()...)
+	errs = append(errs, c.validateOperations()...)
 
 	return errors.Join(errs...)
 }
@@ -286,6 +301,36 @@ func (c *Config) validatePorts() []error {
 		errs = append(errs, fmt.Errorf("webui: invalid port %d", c.WebUIPort))
 	}
 	return errs
+}
+
+func (c *Config) validateOperations() []error {
+	if c.OperationsToken == "" && c.OperationsReadToken == "" {
+		return nil
+	}
+	if !c.WebUIEnabled {
+		return []error{errors.New("operations requires WebUIEnabled")}
+	}
+	if c.OperationsToken == c.OperationsReadToken {
+		return []error{errors.New("operations read and replay tokens must be distinct")}
+	}
+	for _, token := range []string{c.OperationsToken, c.OperationsReadToken} {
+		if token != "" && !validOperationsToken(token) {
+			return []error{errors.New("operations token must contain 32 to 256 visible ASCII characters")}
+		}
+	}
+	return nil
+}
+
+func validOperationsToken(token string) bool {
+	if len(token) < 32 || len(token) > 256 {
+		return false
+	}
+	for i := range len(token) {
+		if token[i] < '!' || token[i] > '~' {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateConfig is a convenience function to validate a config pointer.

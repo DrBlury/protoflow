@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sync"
 	"time"
 
@@ -113,6 +114,9 @@ type Transport struct {
 	wg         sync.WaitGroup
 }
 
+// A schema is interpolated as an unquoted SQL identifier, never as a value.
+var schemaIdentifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$]{0,62}$`)
+
 // New creates a new PostgreSQL-based transport.
 func New(cfg Config, logger watermill.LoggerAdapter) (*Transport, error) {
 	if cfg.ConnectionString == "" {
@@ -120,6 +124,9 @@ func New(cfg Config, logger watermill.LoggerAdapter) (*Transport, error) {
 	}
 
 	cfg = cfg.withDefaults()
+	if !schemaIdentifier.MatchString(cfg.SchemaName) {
+		return nil, fmt.Errorf("invalid PostgreSQL schema identifier")
+	}
 
 	db, err := sql.Open("postgres", cfg.ConnectionString)
 	if err != nil {

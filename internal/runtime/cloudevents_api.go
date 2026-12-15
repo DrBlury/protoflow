@@ -186,6 +186,10 @@ func (s *Service) ConsumeEvents(eventType string, handler EventHandler) error {
 // The same Watermill message is used for in-process retries. Preserve the
 // attempt counter without rewriting the original CloudEvent payload.
 func (s *Service) wrapCloudEventsHandler(reg CloudEventsHandlerRegistration) message.HandlerFunc {
+	return s.wrapCloudEventsOutput(reg, nil)
+}
+
+func (s *Service) wrapCloudEventsOutput(reg CloudEventsHandlerRegistration, forward func(context.Context, ce.Event) ([]*message.Message, error)) message.HandlerFunc {
 	return func(msg *message.Message) ([]*message.Message, error) {
 		evt := tryFromWatermillMessage(msg)
 		ctx := restoreEventCorrelation(msg, &evt)
@@ -201,6 +205,9 @@ func (s *Service) wrapCloudEventsHandler(reg CloudEventsHandlerRegistration) mes
 		}
 		msg.Metadata.Set(ce.ExtAttempt, strconv.Itoa(attempt))
 		err := reg.Handler(ctx, evt)
+		if err == nil && forward != nil {
+			return forward(ctx, evt)
+		}
 		return nil, s.handleCloudEventsResult(ctx, reg.EventType, evt, msg, err)
 	}
 }
@@ -294,7 +301,8 @@ func (s *Service) sendToCloudEventsDLQ(ctx context.Context, eventType string, ev
 		return fmt.Errorf("forward CloudEvent to %s: %w", dlqTopic, pubErr)
 	}
 
-	// Return nil to ack the original message
+	// Acknowledge only after the dead-letter publication succeeds.
+	markPoisoned(ctx)
 	return nil
 }
 

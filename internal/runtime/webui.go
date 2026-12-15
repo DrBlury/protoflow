@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 )
@@ -16,7 +17,22 @@ func (s *Service) StartWebUIServer() {
 		port = 8081
 	}
 
-	s.webUIOnce.Do(func() { s.RegisterHTTPHandler(port, "/api/handlers", http.HandlerFunc(s.handleGetHandlers)) })
+	s.webUIOnce.Do(func() {
+		// ServeMux panics on a conflicting path. Treat a collision with
+		// an application route as a startup error before serving any port.
+		defer func() {
+			if recover() != nil {
+				s.webUIErr = errors.New("protoflow: conflicting WebUI route")
+			}
+		}()
+		s.RegisterHTTPHandler(port, "/api/handlers", http.HandlerFunc(s.handleGetHandlers))
+		if s.dashboard != nil {
+			s.RegisterHTTPHandler(port, "GET /{$}", s.dashboard)
+		}
+		if s.operations != nil {
+			s.registerOperations(port)
+		}
+	})
 }
 
 func (s *Service) handleGetHandlers(w http.ResponseWriter, r *http.Request) {

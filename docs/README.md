@@ -11,6 +11,7 @@ Choose the path that matches the work in front of you.
 | Handle startup, retries and shutdown | [Service lifecycle](configuration/README.md#service-lifecycle) |
 | Choose persistence and delivery behavior | [Transport comparison](transports/README.md) |
 | Inspect an event envelope | [CloudEvents](cloudevents-model.md) and [Protoflow extensions](protoflow-extensions.md) |
+| Follow a correlation ID or replay a failed delivery | [Operations console and protected API](operations.md) |
 | Observe a handler or poison delivery | [Lifecycle hooks](../examples/hooks/main.go) and [DLQ metrics](../examples/dlq_metrics/main.go) |
 | Reproduce CI and propose changes | [Local development](development/README.md) and [contributing](../CONTRIBUTING.md) |
 

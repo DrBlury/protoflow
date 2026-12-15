@@ -13,7 +13,23 @@
 
 **Write a typed Go handler for a message and choose how it travels.** Protoflow connects Protobuf and JSON handlers to [Watermill](https://watermill.io/) and manages the router, publishers and subscribers.
 
-[Quick start](#quick-start) · [HTTP to events](docs/http-to-events.md) · [Transports](#supported-transports) · [Middleware](#default-middleware-stack) · [Examples](#examples)
+[Quick start](#quick-start) · [Watch a parcel](#trace-and-recover-a-parcel) · [Multi-topic handlers](docs/handlers/routing.md) · [HTTP to events](docs/http-to-events.md) · [Transports](#supported-transports) · [Middleware](#default-middleware-stack) · [Examples](#examples)
+
+## Trace and recover a parcel
+
+From a checkout with Go 1.26+, cgo and a C compiler, start the [parcel service](examples/operations/main.go).
+
+```sh
+go run ./examples/operations
+```
+
+1. Open [the console](http://127.0.0.1:8081/). The demo prints the path of a private token file. If you already set `PROTOFLOW_OPERATIONS_TOKEN`, use that credential.
+2. Select **Dead letters**, unlock the console and choose `labels.print`. The first label failed once. The audit handler has already received its copy.
+3. Review the message and choose **Replay message**. Under **Live flow**, follow `parcel-1001`. Select a message ID to isolate one delivery or export its metadata. Stop with Ctrl+C to remove the disposable queue.
+
+[![Parcel dispatch timeline showing separate label and audit deliveries and a recovered label](assets/parcel-trace.png)](docs/operations.md)
+
+[Multi-topic handlers](docs/handlers/routing.md) run once per input delivery and publish each result to every output. Each branch has its own delivery ID. Retry a partial fan-out with idempotent downstream effects. The [operator guide](docs/operations.md) covers read-only credentials, the 512-event window and native SQLite and PostgreSQL queue replay.
 
 ## Follow an order event
 
@@ -122,6 +138,7 @@ See [configuration and delivery settings](docs/configuration/README.md) for retr
 
 | Run from the checkout | What to expect |
 | --- | --- |
+| `go run ./examples/operations` | Web and shop orders, a label printer failure and a live replay console |
 | `go run ./examples/simple` | A single delivery over an in-memory channel |
 | `go run ./examples/http` | A loopback order API and JSON worker |
 | `go run ./examples/sqlite` | Immediate and delayed jobs in an isolated temporary database |

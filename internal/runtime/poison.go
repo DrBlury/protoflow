@@ -57,6 +57,7 @@ func (s *Service) poisonMiddlewareWithFilter(filter func(error) bool, metrics *D
 				// Preserve both causes so the caller can see the failed forward.
 				return nil, errors.Join(err, fmt.Errorf("publish to poison queue: %w", pubErr))
 			}
+			markPoisoned(msg.Context())
 			if metrics != nil {
 				ctx := msg.Context()
 				retries, _ := ctx.Value(retryAttemptKey{}).(int)

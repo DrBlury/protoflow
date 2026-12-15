@@ -20,6 +20,8 @@ type handlerRegistration struct {
 	Handler             message.HandlerFunc
 	consumeMessageType  proto.Message
 	skipProtoValidation bool
+	routes              *Routes
+	cloud               *CloudEventsHandlerRegistration
 }
 
 // MessageHandlerRegistration wires a raw Watermill handler without typed helpers.
@@ -34,6 +36,14 @@ type MessageHandlerRegistration struct {
 
 // RegisterMessageHandler attaches the provided handler to the service router.
 func RegisterMessageHandler(svc *Service, cfg MessageHandlerRegistration) error {
+	return registerMessageHandler(svc, cfg, nil)
+}
+
+func RegisterMessageRoutes(svc *Service, routes Routes, cfg MessageHandlerRegistration) error {
+	return registerMessageHandler(svc, cfg, &routes)
+}
+
+func registerMessageHandler(svc *Service, cfg MessageHandlerRegistration, routes *Routes) error {
 	if svc == nil {
 		return errspkg.ErrServiceRequired
 	}
@@ -45,12 +55,18 @@ func RegisterMessageHandler(svc *Service, cfg MessageHandlerRegistration) error 
 		Subscriber:   cfg.Subscriber,
 		Publisher:    cfg.Publisher,
 		Handler:      cfg.Handler,
+		routes:       routes,
 	})
 }
 
 func (s *Service) registerHandler(cfg handlerRegistration) error {
-	if cfg.Handler == nil {
+	if cfg.Handler == nil && cfg.cloud == nil {
 		return errspkg.ErrHandlerRequired
+	}
+	if cfg.routes != nil {
+		if err := cfg.prepareRoutes(); err != nil {
+			return err
+		}
 	}
 	if cfg.ConsumeQueue == "" {
 		return errspkg.ErrConsumeQueueRequired
@@ -58,6 +74,7 @@ func (s *Service) registerHandler(cfg handlerRegistration) error {
 	if err := s.bindTransport(&cfg); err != nil {
 		return err
 	}
+	cfg.Publisher = s.operations.wrapPublisher(cfg.Publisher)
 	if cfg.consumeMessageType != nil && cfg.Name == "" {
 		cfg.Name = fmt.Sprintf("%T-Handler", cfg.consumeMessageType)
 	}
@@ -69,6 +86,12 @@ func (s *Service) registerHandler(cfg handlerRegistration) error {
 	defer s.lifecycleMu.Unlock()
 	if err := s.registrationError(); err != nil {
 		return err
+	}
+	if err := s.checkRouteCycle(cfg); err != nil {
+		return err
+	}
+	if cfg.routes != nil {
+		return s.addRoutes(cfg)
 	}
 	return s.addHandler(cfg)
 }
@@ -89,7 +112,7 @@ func (s *Service) bindTransport(cfg *handlerRegistration) error {
 	if cfg.Subscriber == nil {
 		return errspkg.ErrSubscriberRequired
 	}
-	if cfg.PublishQueue != "" && cfg.Publisher == nil {
+	if cfg.Publisher == nil && (cfg.PublishQueue != "" || cfg.routes != nil && len(cfg.routes.Outputs) > 0) {
 		return errspkg.ErrPublisherRequired
 	}
 	return nil
@@ -102,6 +125,9 @@ func (s *Service) addHandler(cfg handlerRegistration) error {
 		ConsumeQueue: cfg.ConsumeQueue,
 		PublishQueue: cfg.PublishQueue,
 		Stats:        stats,
+	}
+	if cfg.routes != nil {
+		s.bindRoutes(&cfg, info)
 	}
 
 	s.handlersMu.Lock()

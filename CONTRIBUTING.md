@@ -45,6 +45,21 @@ Use the [warehouse exercise](docs/command-journal.md#follow-a-real-warehouse-ord
 
 In a test, let two clients compete for a last unit. Expect one reservation and one rejection, then retry both keys after a restart. Confirm the same operation IDs, a continuous per-scope history and exactly one unit on hold. Separate expected rejections from unavailable dependencies or a corrupt projection. The latter must stop the decision so a retry can succeed after repair.
 
+## Verify the operator console
+
+The [dashboard](dashboard) is embedded in Go and has no external assets at runtime. Start [the parcel example](examples/operations) manually or run the browser tests from a clean checkout with Node 22+, Go and a C compiler.
+
+```sh
+cd tests/dashboard
+npm ci --ignore-scripts
+npx playwright install chromium firefox webkit
+PROTOFLOW_BROWSERS=chromium,firefox,webkit npm test
+```
+
+Each case uses a new private SQLite queue, a fresh browser context and separate operator and read credentials. It verifies the dashboard, rejection of a wrong token, read-only review, cancellation, a real replay and an exported trace without message bodies. The timestamps and message IDs come from that run. Use `PROTOFLOW_CAPTURES` for optional Chromium captures. The WebKit launch on macOS requires the normal login home and an existing default keychain.
+
+Before changing [multi-topic delivery](docs/handlers/routing.md), test every format with both in-process and SQL transports. Confirm a failure on one branch cannot silently drop another. Preserve the stable route identifier across retries, keep the correlation ID, and exercise an idempotent receiver.
+
 ## Submit a change
 
 Describe the behavior before and after the patch, any migration needed and the exact checks you ran. Distinguish skipped providers from passing integration tests. Update the public example, documentation and tests in the same change. For integration work, include the resolved Protoflow revision and the matching Hatch or APIWeaver revision.

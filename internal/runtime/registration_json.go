@@ -7,6 +7,14 @@ import (
 
 // RegisterJSONHandler converts the typed JSON handler into a Watermill handler and registers it.
 func RegisterJSONHandler[T any, O any](svc *Service, cfg handlerpkg.JSONHandlerRegistration[T, O]) error {
+	return registerJSONHandler(svc, cfg, nil)
+}
+
+func RegisterJSONRoutes[T any, O any](svc *Service, routes Routes, cfg handlerpkg.JSONHandlerRegistration[T, O]) error {
+	return registerJSONHandler(svc, cfg, &routes)
+}
+
+func registerJSONHandler[T any, O any](svc *Service, cfg handlerpkg.JSONHandlerRegistration[T, O], routes *Routes) error {
 	if svc == nil {
 		return errspkg.ErrServiceRequired
 	}
@@ -22,5 +30,6 @@ func RegisterJSONHandler[T any, O any](svc *Service, cfg handlerpkg.JSONHandlerR
 		PublishQueue:        cfg.PublishQueue,
 		Handler:             wrapped,
 		skipProtoValidation: true,
+		routes:              routes,
 	})
 }

@@ -375,18 +375,8 @@ func (t *Transport) nackMessage(id int64, topic string) {
 	}
 
 	if retryCount >= t.config.MaxRetries {
-		_, err = t.db.Exec(`
-			INSERT INTO dead_letter_queue (uuid, original_topic, payload, metadata, error_message, retry_count)
-			SELECT uuid, topic, payload, metadata, 'max retries exceeded', retry_count
-			FROM messages WHERE id = ?
-		`, id)
-		if err != nil && t.logger != nil {
+		if err := t.moveToDLQ(id, topic); err != nil && t.logger != nil {
 			t.logger.Error("failed to move message to DLQ", err, nil)
-		}
-
-		_, err = t.db.Exec(`DELETE FROM messages WHERE id = ?`, id)
-		if err != nil && t.logger != nil {
-			t.logger.Error("failed to delete message after DLQ move", err, nil)
 		}
 	} else {
 		backoffSeconds := 1 * (retryCount + 1)

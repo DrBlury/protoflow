@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -318,8 +319,20 @@ func (h *HandlerStats) MarshalJSON() ([]byte, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	// Public dashboard snapshots retain counters and health states. A
+	// handler error or a dependency detail may contain payloads or secrets.
 	type Alias HandlerStats
-	return json.Marshal((*Alias)(h))
+	summary := h.Errors
+	summary.LastError = ""
+	deps := slices.Clone(h.Dependencies)
+	for i := range deps {
+		deps[i].Details = ""
+	}
+	return json.Marshal(struct {
+		*Alias
+		Errors       ErrorBreakdown     `json:"errors"`
+		Dependencies []DependencyHealth `json:"dependencies"`
+	}{(*Alias)(h), summary, deps})
 }
 
 func (e *ErrorBreakdown) Record(category ErrorCategory, err error) {

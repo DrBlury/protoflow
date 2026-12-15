@@ -43,6 +43,8 @@ type OutboxStore interface {
 // ServiceDependencies holds the optional collaborators that the Service can use.
 // Leave fields nil to skip the related middleware.
 type ServiceDependencies struct {
+	// Dashboard optionally serves GET / on the WebUI listener. The page is public.
+	Dashboard                 http.Handler
 	Outbox                    OutboxStore
 	Validator                 ProtoValidator
 	Middlewares               []MiddlewareRegistration // Appended after the default middleware chain.
@@ -84,6 +86,9 @@ type Service struct {
 	httpCtx                         context.Context
 	httpCancel                      context.CancelFunc
 	webUIOnce                       sync.Once
+	webUIErr                        error
+	dashboard                       http.Handler
+	operations                      *operations
 	stopped                         bool
 	closePublisher, closeSubscriber func() error
 
@@ -130,6 +135,7 @@ func TryNewService(conf *configpkg.Config, log loggingpkg.ServiceLogger, ctx con
 		Conf:            conf,
 		Logger:          log,
 		validator:       deps.Validator,
+		dashboard:       deps.Dashboard,
 		outbox:          deps.Outbox,
 		protoRegistry:   make(map[string]func() proto.Message),
 		resourceTracker: newResourceTracker(),
@@ -206,6 +212,9 @@ func (s *Service) StartContext(parent context.Context) (result error) {
 		return err
 	}
 	s.StartWebUIServer()
+	if s.webUIErr != nil {
+		return s.webUIErr
+	}
 	if err := s.startHTTPServers(ctx, fail); err != nil {
 		return err
 	}
@@ -266,6 +275,10 @@ func (s *Service) stop(cause error) {
 }
 
 func (s *Service) registerConfiguredMiddlewares(deps ServiceDependencies) error {
+	if s.Conf.OperationsToken != "" || s.Conf.OperationsReadToken != "" {
+		s.operations = newOperations(s.Conf.OperationsToken, s.Conf.OperationsReadToken, s.subscriber)
+		s.router.AddMiddleware(s.operations.observe)
+	}
 	var defaults []MiddlewareRegistration
 	if !deps.DisableDefaultMiddlewares {
 		defaults = DefaultMiddlewares()
@@ -329,7 +342,7 @@ func (s *Service) Publish(ctx context.Context, topic string, msgs ...*message.Me
 	for _, msg := range msgs {
 		attachPublishContext(ctx, msg)
 	}
-	return s.publisher.Publish(topic, msgs...)
+	return s.operations.wrapPublisher(s.publisher).Publish(topic, msgs...)
 }
 
 func (s *Service) RegisterHTTPHandler(port int, pattern string, handler http.Handler) {

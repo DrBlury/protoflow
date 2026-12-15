@@ -86,3 +86,34 @@ jobs:
           exit-code: "1"
           severity: "CRITICAL,HIGH"
           scanners: "vuln,secret"
+
+  browser:
+    name: Parcel dashboard and SQL replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Keep the preinstalled browser revisions in sync with tests/dashboard/package-lock.json.
+    container:
+      image: mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe
+      options: --shm-size=1g
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.x"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: tests/dashboard/package-lock.json
+      - name: Enable the SQLite driver in the parcel service
+        run: |
+          if ! command -v cc >/dev/null || ! test -f /usr/include/stdlib.h; then
+            apt-get update
+            apt-get install -y --no-install-recommends gcc libc6-dev
+          fi
+      - run: npm ci --ignore-scripts
+        working-directory: tests/dashboard
+      - run: npm test
+        working-directory: tests/dashboard
+        env:
+          PROTOFLOW_BROWSERS: chromium,firefox,webkit

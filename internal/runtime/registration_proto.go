@@ -8,6 +8,14 @@ import (
 
 // RegisterProtoHandler converts the typed handler into a Watermill handler and registers it on the Service router.
 func RegisterProtoHandler[T proto.Message](svc *Service, cfg handlerpkg.ProtoHandlerRegistration[T]) error {
+	return registerProtoHandler(svc, cfg, nil)
+}
+
+func RegisterProtoRoutes[T proto.Message](svc *Service, routes Routes, cfg handlerpkg.ProtoHandlerRegistration[T]) error {
+	return registerProtoHandler(svc, cfg, &routes)
+}
+
+func registerProtoHandler[T proto.Message](svc *Service, cfg handlerpkg.ProtoHandlerRegistration[T], routes *Routes) error {
 	if svc == nil {
 		return errspkg.ErrServiceRequired
 	}
@@ -38,6 +46,7 @@ func RegisterProtoHandler[T proto.Message](svc *Service, cfg handlerpkg.ProtoHan
 		PublishQueue:       cfg.PublishQueue,
 		Handler:            wrapped,
 		consumeMessageType: prototype,
+		routes:             routes,
 	}); err != nil {
 		return err
 	}

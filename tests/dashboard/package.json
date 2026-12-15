@@ -1,0 +1,14 @@
+{
+  "name": "protoflow-dashboard-tests",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test dashboard.test.js"
+  },
+  "devDependencies": {
+    "playwright": "1.66.0"
+  }
+}

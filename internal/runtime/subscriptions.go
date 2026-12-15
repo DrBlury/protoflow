@@ -16,6 +16,8 @@ import (
 // a waiter behind and permits early consumers to run against a partial graph.
 type subscription struct {
 	name, topic string
+	outputs     []string
+	routed      bool
 	source      message.Subscriber
 	deliveries  chan *message.Message
 	closeSource func() error
@@ -24,6 +26,7 @@ type subscription struct {
 func (s *Service) registerSubscription(cfg handlerRegistration) *subscription {
 	sub := &subscription{
 		name: cfg.Name, topic: cfg.ConsumeQueue, source: cfg.Subscriber,
+		outputs: cfg.destinations(), routed: cfg.routes != nil,
 		closeSource: sync.OnceValue(cfg.Subscriber.Close),
 	}
 	s.subscriptions = append(s.subscriptions, sub)

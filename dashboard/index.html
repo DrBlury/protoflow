@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>@@name@@ · Protoflow</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 42 42'%3E%3Cpath fill='%23ff7316' d='M1 34L14 12L37 7ZM11 34L25 28L35 34Z'/%3E%3Cpath fill='%2320deed' d='M6 34L25 20L41 18Z'/%3E%3C/svg%3E">
+  <style>@@css@@</style>
+</head>
+<body>
+  <svg class="icons" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="brand" viewBox="0 0 182 117">
+      <path d="M0 117 53 21 152 0Z" fill="#ff7417"/><path d="M0 117 53 21 81 39Z" fill="#ffac46"/>
+      <path d="M26 117 99 55 182 47Z" fill="#20deed"/><path d="M26 117 99 55 114 68Z" fill="#099cbe"/>
+      <path d="M47 117 107 90 149 117Z" fill="#ff7715"/>
+    </symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="m7 4 12 8-12 8Z"/></symbol>
+    <symbol id="bars" viewBox="0 0 24 24"><path stroke-width="3" d="M8 5v14m8-14v14"/></symbol>
+    <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="unlock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0m-4 8v2"/></symbol>
+    <symbol id="activity" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+    <symbol id="tray" viewBox="0 0 24 24"><path d="M3 13 6 5h12l3 8v6H3ZM3 13h5l2 3h4l2-3h5"/></symbol>
+    <symbol id="right" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  </svg>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <div class="shell bar">
+      <span class="product"><svg class="mark" aria-hidden="true"><use href="#brand"/></svg>Protoflow</span>
+      <span class="sep">/</span><strong id="service">@@name@@</strong>
+      <div class="controls">
+        <span id="status" role="status">Connecting</span>
+        <button id="pause" aria-label="Pause updates" title="Pause updates (Space)"><svg><use href="#bars"/></svg><span>Pause</span></button>
+        <button id="theme" class="icon" aria-label="Switch color theme" title="Switch color theme"><svg><use href="#sun"/></svg></button>
+      </div>
+    </div>
+    <nav class="shell" aria-label="Dashboard">
+      <a href="#overview" aria-current="page"><svg><use href="#grid"/></svg>Overview</a>
+      <a href="#stream"><svg><use href="#activity"/></svg>Live flow</a>
+      <a href="#dead-letters"><svg><use href="#tray"/></svg>Dead letters</a>
+    </nav>
+  </header>
+  <main id="main" class="shell" tabindex="-1">
+    <p id="error" class="alert" role="alert" hidden></p>
+    <section id="overview">
+      <div class="intro">
+        <div><h1>Message activity</h1><p id="caption">Waiting for the first handler sample</p></div>
+        <a class="quiet" href="/api/handlers" target="_blank" rel="noopener">View JSON ↗</a>
+      </div>
+      <div class="box summary">
+        <div class="stats">
+          <div><span>Handled</span><strong id="total">—</strong></div>
+          <div><span>Failures</span><strong id="faults">—</strong></div>
+          <div><span>In flight</span><strong id="active">—</strong></div>
+          <div><span>Throughput</span><strong id="rate">—</strong> <small>/s</small></div>
+        </div>
+        <div class="chart">
+          <div class="flex key"><b>Handler activity</b><span><i></i>Handled</span><span><i></i>Failed</span><span id="window">Last minute</span></div>
+          <div id="plot" role="img" aria-label="Recent handler calls per second">
+            <svg viewBox="0 0 900 126" preserveAspectRatio="none">
+              <defs><linearGradient id="tint" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0" stop-color="currentColor" stop-opacity=".21"/><stop offset="1" stop-color="currentColor" stop-opacity=".01"/></linearGradient></defs>
+              <path class="grid" d="M0 8H900M0 61H900M0 115H900"/>
+              <path id="area" fill="url(#tint)"/>
+              <path id="trend"/><path id="loss"/>
+            </svg>
+            <span id="peak"></span>
+          </div>
+          <div class="ticks"><span>−60s</span><span>−45s</span><span>−30s</span><span>−15s</span><span>Now</span></div>
+        </div>
+      </div>
+      <div class="flex filters"><h2>Handlers <span class="badge" id="count"></span></h2>
+        <label class="find"><svg><use href="#search"/></svg><input id="query" type="search" aria-label="Filter handlers or topics" placeholder="Find handler or topic"><kbd>/</kbd></label>
+        <select id="state" aria-label="Filter by activity"><option value="">All handlers</option><option value="faults">With failures</option><option value="idle">No activity</option><option value="busy">In flight</option></select>
+      </div>
+      <div class="box">
+        <div class="row heading" aria-hidden="true"><span>Handler and route</span><span>Handled</span><span>Failed</span><span>p95</span><span></span></div>
+        <div id="list"></div>
+      </div>
+      <p class="note">Handled includes failed attempts. Counts cover this process. Latency uses recent samples. Rate uses successive reads.</p>
+    </section>
+    <section id="ops" hidden>
+      <div class="intro"><div><h1 id="opTitle">Live flow</h1><p id="opHint"></p></div>
+        <div class="flex role"><span hidden class="tag" id="access"></span><button id="lock" hidden>Lock console</button></div></div>
+      <div id="gate" class="box gate">
+        <div class="sigil"><svg><use href="#unlock"/></svg></div>
+        <div><h2>Operator access</h2>
+          <p>Use the operations token for this service. It stays in this tab until you lock the console or reload.</p>
+          <form id="unlockForm" autocomplete="off">
+            <label for="token">Operations token</label>
+            <div class="flex"><input type="password" id="token" autocomplete="off" required maxlength="256" placeholder="Enter token"><button class="primary" type="submit">Unlock</button></div>
+          </form>
+          <p class="note" id="gateNote">For a generated service, check the private .env file for PROTOFLOW_OPERATIONS_TOKEN.</p>
+        </div>
+      </div>
+      <div id="stream" hidden>
+        <div class="flex filters">
+          <label class="find"><svg><use href="#search"/></svg><input id="eventSearch" type="search" aria-label="Filter events" placeholder="Handler, topic or message ID"><kbd>/</kbd></label>
+          <select id="kind" aria-label="Filter by event type"><option value="">All events</option><option value="published">Published</option><option value="processed">Processed</option><option value="failed">Failed</option><option value="poisoned">Poisoned</option><option value="replayed">Replayed</option></select>
+          <button id="export" title="Download visible event metadata as JSON">Export JSON</button>
+        </div>
+        <form id="correlate" class="flex">
+          <label for="trace">Correlation ID</label><input id="trace" maxlength="256" placeholder="Follow a single request" autocomplete="off">
+          <button type="submit">Follow</button><button type="button" id="reset" hidden>Clear</button>
+        </form>
+        <div class="box">
+          <div class="flex stripe"><b id="flowTitle">Latest events</b><span id="position"></span></div>
+          <div id="tracing" hidden></div><div id="events"></div>
+        </div>
+        <p class="note" id="flowNote"></p>
+      </div>
+      <div id="dead-letters" hidden>
+        <p id="unsupported" class="box empty" hidden>Dead-letter review requires a supported SQLite or PostgreSQL message transport. Application database settings alone do not enable replay.</p>
+        <div id="review">
+          <div class="flex filters"><label for="topic">Source topic</label><select id="topic"></select><button id="refresh">Refresh queue</button></div>
+          <div class="box"><div class="flex stripe"><b id="queueTitle">Waiting for review</b><span id="queueCount"></span></div><div id="queue"></div></div>
+          <div class="flex pager"><span id="pageRange"></span><button id="prev">Previous</button><button id="next">Next</button></div>
+          <p class="note">Replay returns one message to its original topic. Resolve the cause first and check for external side effects. Other operators can update the queue while you review it.</p>
+        </div>
+      </div>
+    </section>
+    <div class="flex foot"><span id="clock">No sample yet</span><span>Protoflow · <kbd>/</kbd> Find &nbsp; <kbd>Space</kbd> Pause</span></div>
+  </main>
+  <dialog id="confirm" aria-labelledby="modalHeading">
+    <h2 id="modalHeading">Replay one message?</h2>
+    <p>The original consumer will receive another delivery. Side effects may run again.</p>
+    <dl id="selection"></dl>
+    <div class="flex"><button id="cancel">Cancel</button><button id="retry" class="primary">Replay message</button></div>
+  </dialog>
+  <p id="toast" role="status" hidden></p>
+  <script>@@js@@</script>
+</body>
+</html>
