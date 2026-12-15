@@ -20,6 +20,10 @@
 
 [Hatch](https://github.com/DrBlury/hatch) can scaffold a service. [APIWeaver](https://github.com/DrBlury/apiweaver) supplies the HTTP request ID. Protoflow carries it to a worker through broker metadata. [Follow a request](docs/http-to-events.md) from `X-Request-ID` to a saved receipt.
 
+### Handle retries and competing writes
+
+When a client loses a response, a second submission can otherwise reserve the same stock twice. The optional [command journal](docs/command-journal.md) accepts an idempotency key, keeps per-scope order in SQLite or PostgreSQL and retries delivery until a worker commits the decision. [Run the service test](journal/service_test.go) with `go test -race -v ./journal`.
+
 ## Quick Start
 
 Run a complete round trip from a checkout with Go 1.26 or later. The [example](examples/simple/main.go) subscribes, publishes an order through an in-memory channel, prints `Receipt created for order-1042` and shuts down.

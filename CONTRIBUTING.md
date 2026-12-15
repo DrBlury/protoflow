@@ -25,6 +25,7 @@ The [development guide](docs/development/README.md) covers the linter version, o
 | Payload, metadata or validation | [handlers](internal/runtime/handlers) and [CloudEvents](internal/runtime/cloudevents) | A round trip plus malformed input, explicit overrides and a caller-owned metadata map |
 | Transport or delivery | [transport](transport) and [runtime bindings](internal/runtime/transport) | Successful delivery, unavailable broker, cancellation, retry and shutdown |
 | Lifecycle, middleware or hooks | [runtime](internal/runtime) | Startup failure, concurrent stop, handler error, cleanup and a race run |
+| Durable admission and delivery | [Command journal](docs/command-journal.md) and [public tests](journal) | Duplicate and conflicting keys, a rollback, restart after a lost delivery and unchanged typed JSON on both databases |
 | A cross-project workflow | [HTTP example](examples/http) and [workflow test](workflow_test.go) | Follow the HTTP request ID through the final consumer on a durable queue |
 
 Keep existing interfaces implementable by downstream applications. A separate narrow interface such as `JSONProducer` lets existing `Producer` implementations keep compiling. Avoid introducing a framework dependency into the core library for convenience in a single example.
