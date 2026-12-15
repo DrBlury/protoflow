@@ -17,8 +17,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	cepkg "github.com/drblury/protoflow/internal/runtime/cloudevents"
-	handlerpkg "github.com/drblury/protoflow/internal/runtime/handlers"
-	idspkg "github.com/drblury/protoflow/internal/runtime/ids"
+	errspkg "github.com/drblury/protoflow/internal/runtime/errors"
 	loggingpkg "github.com/drblury/protoflow/internal/runtime/logging"
 )
 
@@ -185,20 +184,6 @@ func unprocessable(err error) bool {
 	return errors.As(err, &invalid) || errors.Is(err, cepkg.ErrUnprocessable)
 }
 
-// PoisonQueueMiddleware publishes messages that match the supplied filter to the configured poison queue.
-func PoisonQueueMiddleware(filter func(error) bool) MiddlewareRegistration {
-	return MiddlewareRegistration{
-		Name: "poison_queue",
-		Builder: func(s *Service) (message.HandlerMiddleware, error) {
-			f := filter
-			if f == nil {
-				f = unprocessable
-			}
-			return s.poisonMiddlewareWithFilter(f)
-		},
-	}
-}
-
 // RecovererMiddleware converts panics into handler errors so they can be retried or sent to the poison queue.
 func RecovererMiddleware() MiddlewareRegistration {
 	return MiddlewareRegistration{
@@ -211,6 +196,13 @@ func RecovererMiddleware() MiddlewareRegistration {
 func (s *Service) RegisterMiddleware(cfg MiddlewareRegistration) error {
 	if s.router == nil {
 		return errors.New("router is not initialised")
+	}
+
+	s.lifecycleMu.Lock()
+	stateErr := s.registrationError()
+	s.lifecycleMu.Unlock()
+	if stateErr != nil {
+		return stateErr
 	}
 
 	var mw message.HandlerMiddleware
@@ -231,23 +223,16 @@ func (s *Service) RegisterMiddleware(cfg MiddlewareRegistration) error {
 		return nil
 	}
 
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if err := s.registrationError(); err != nil {
+		return err
+	}
 	s.router.AddMiddleware(mw)
 	return nil
 }
 
-// correlationIDMiddleware injects a correlation ID into the message metadata when missing.
-func (s *Service) correlationIDMiddleware() message.HandlerMiddleware {
-	return func(h message.HandlerFunc) message.HandlerFunc {
-		return func(msg *message.Message) ([]*message.Message, error) {
-			if _, ok := msg.Metadata[handlerpkg.MetadataKeyCorrelationID]; !ok {
-				msg.Metadata[handlerpkg.MetadataKeyCorrelationID] = idspkg.CreateULID()
-			}
-			return h(msg)
-		}
-	}
-}
-
-// protoValidateMiddleware validates protobuf payloads using the registered message prototypes.
+// protoValidateMiddleware validates protobuf payloads using registered prototypes.
 func (s *Service) protoValidateMiddleware() message.HandlerMiddleware {
 	if s.validator == nil {
 		return func(h message.HandlerFunc) message.HandlerFunc {
@@ -255,12 +240,6 @@ func (s *Service) protoValidateMiddleware() message.HandlerMiddleware {
 		}
 	}
 
-	// Helper to log safely when logger may be nil (e.g., in tests)
-	logDebug := func(msg string, fields loggingpkg.LogFields) {
-		if s.Logger != nil {
-			s.Logger.Debug(msg, fields)
-		}
-	}
 	logError := func(msg string, err error, fields loggingpkg.LogFields) {
 		if s.Logger != nil {
 			s.Logger.Error(msg, err, fields)
@@ -269,16 +248,11 @@ func (s *Service) protoValidateMiddleware() message.HandlerMiddleware {
 
 	return func(h message.HandlerFunc) message.HandlerFunc {
 		return func(msg *message.Message) ([]*message.Message, error) {
-			eventType, ok := msg.Metadata[handlerpkg.MetadataKeyEventSchema]
-			if !ok {
-				logDebug("missing event_message_schema in metadata", nil)
+			eventType, newProtoFunc := s.validationSchema(msg)
+			if newProtoFunc == nil && eventType == "" {
 				return h(msg)
 			}
-
-			s.protoRegistryMu.RLock()
-			newProtoFunc, ok := s.protoRegistry[eventType]
-			s.protoRegistryMu.RUnlock()
-			if !ok {
+			if newProtoFunc == nil {
 				err := fmt.Errorf("unknown event type: %s", eventType)
 				logError("unknown event type", err, loggingpkg.LogFields{"event_message_schema": eventType})
 				return nil, &UnprocessableEventError{
@@ -289,11 +263,9 @@ func (s *Service) protoValidateMiddleware() message.HandlerMiddleware {
 
 			protoMsg := newProtoFunc()
 			if err := protojson.Unmarshal(msg.Payload, protoMsg); err != nil {
-				logError("failed to unmarshal protobuf message", err, loggingpkg.LogFields{"event_message_schema": eventType})
-				return nil, &UnprocessableEventError{
-					eventMessage: msg.UUID,
-					err:          err,
-				}
+				decodeErr := &errspkg.DecodeError{Format: "protobuf", Err: err}
+				logError("failed to unmarshal protobuf message", decodeErr, loggingpkg.LogFields{"event_message_schema": eventType})
+				return nil, &UnprocessableEventError{eventMessage: msg.UUID, err: decodeErr}
 			}
 			if err := s.validator.Validate(protoMsg); err != nil {
 				logError("failed to validate protobuf message", err, loggingpkg.LogFields{"event_message_schema": eventType})
@@ -305,27 +277,6 @@ func (s *Service) protoValidateMiddleware() message.HandlerMiddleware {
 			return h(msg)
 		}
 	}
-}
-
-// poisonMiddlewareWithFilter publishes poison messages based on the provided filter.
-func (s *Service) poisonMiddlewareWithFilter(filter func(err error) bool) (message.HandlerMiddleware, error) {
-	if s.Conf == nil {
-		return nil, errors.New("service config is required for poison queue middleware")
-	}
-	if s.publisher == nil {
-		return nil, errors.New("publisher is required for poison queue middleware")
-	}
-
-	mw, err := middleware.PoisonQueueWithFilter(
-		s.publisher,
-		s.Conf.PoisonQueue,
-		filter,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	return mw, nil
 }
 
 // Payloads and header values may contain credentials.
@@ -379,6 +330,8 @@ func (s *Service) retryMiddleware() message.HandlerMiddleware {
 	return s.retryMiddlewareWithConfig(RetryMiddlewareConfig{})
 }
 
+type retryAttemptKey struct{}
+
 func (s *Service) retryMiddlewareWithConfig(cfg RetryMiddlewareConfig) message.HandlerMiddleware {
 	cfg = cfg.withDefaults()
 	return func(next message.HandlerFunc) message.HandlerFunc {
@@ -389,6 +342,7 @@ func (s *Service) retryMiddlewareWithConfig(cfg RetryMiddlewareConfig) message.H
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
+				msg.SetContext(context.WithValue(ctx, retryAttemptKey{}, attempt))
 				out, err := next(msg)
 				if err == nil || attempt >= cfg.MaxRetries || cfg.RetryIf != nil && !cfg.RetryIf(err) {
 					return out, err

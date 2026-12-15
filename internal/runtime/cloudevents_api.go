@@ -95,7 +95,7 @@ func WithCorrelationID(correlationID string) PublishOption {
 // PublishEvent publishes a CloudEvent to the specified event type topic.
 func (s *Service) PublishEvent(ctx context.Context, evt ce.Event) error {
 	if s == nil {
-		return errors.New("event service is nil")
+		return fmt.Errorf("event service is nil: %w", errspkg.ErrServiceRequired)
 	}
 	if s.publisher == nil {
 		return errspkg.ErrPublisherRequired
@@ -108,7 +108,7 @@ func (s *Service) PublishEvent(ctx context.Context, evt ce.Event) error {
 // CloudEvent ID and type, but use a fresh transport ID so durable queues can
 // insert the new row before acknowledging the original.
 func (s *Service) publishTo(ctx context.Context, topic string, evt ce.Event, forwarded bool) error {
-	msg, err := toWatermillMessage(evt)
+	msg, err := toWatermillMessage(eventWithCorrelation(ctx, evt))
 	if err != nil {
 		return err
 	}
@@ -187,8 +187,8 @@ func (s *Service) ConsumeEvents(eventType string, handler EventHandler) error {
 // attempt counter without rewriting the original CloudEvent payload.
 func (s *Service) wrapCloudEventsHandler(reg CloudEventsHandlerRegistration) message.HandlerFunc {
 	return func(msg *message.Message) ([]*message.Message, error) {
-		ctx := msg.Context()
 		evt := tryFromWatermillMessage(msg)
+		ctx := restoreEventCorrelation(msg, &evt)
 		if reg.MaxAttempts > 0 {
 			ce.SetMaxAttempts(&evt, reg.MaxAttempts)
 		}
@@ -338,7 +338,8 @@ func RegisterCloudEventsHandler(s *Service, reg CloudEventsHandlerRegistration) 
 
 	return s.registerHandler(handlerRegistration{
 		Name: reg.Name, ConsumeQueue: reg.EventType,
-		Handler: s.wrapCloudEventsHandler(reg),
+		Handler:             s.wrapCloudEventsHandler(reg),
+		skipProtoValidation: true,
 	})
 }
 
@@ -355,22 +356,7 @@ type EventContext struct {
 
 // UnmarshalData unmarshals the event data into the provided struct.
 func (ec *EventContext) UnmarshalData(v any) error {
-	if ec.Event.Data == nil {
-		return errors.New("event has no data")
-	}
-
-	// If data is already the right type
-	if ec.Event.DataBase64 != nil {
-		return errors.New("base64 data not supported, use DataBase64 directly")
-	}
-
-	// Marshal then unmarshal to handle type conversion
-	data, err := json.Marshal(ec.Event.Data)
-	if err != nil {
-		return fmt.Errorf("failed to marshal event data: %w", err)
-	}
-
-	return json.Unmarshal(data, v)
+	return ec.Event.UnmarshalData(v)
 }
 
 // Publish publishes a response event, copying tracing context.

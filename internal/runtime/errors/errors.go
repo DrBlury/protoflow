@@ -3,6 +3,11 @@ package errors
 import sterrors "errors"
 
 var (
+	ErrUnprocessable               = sterrors.New("protoflow: unprocessable message")
+	ErrServiceNotReady             = sterrors.New("protoflow: service is not ready")
+	ErrServiceStopped              = sterrors.New("protoflow: service stopped")
+	ErrServiceStarted              = sterrors.New("protoflow: service already started")
+	ErrSubscriberRequired          = sterrors.New("protoflow: subscriber is required")
 	ErrServiceRequired             = sterrors.New("protoflow: event service is required")
 	ErrHandlerRequired             = sterrors.New("protoflow: handler function is required")
 	ErrConsumeQueueRequired        = sterrors.New("protoflow: consume queue is required")
@@ -36,3 +41,14 @@ func NewConfigValidationError(err error) error {
 	}
 	return ConfigValidationError{Err: err}
 }
+
+// DecodeError keeps payload fragments out of logs and poison headers while
+// preserving the codec error for callers using errors.As.
+type DecodeError struct {
+	Format string
+	Err    error
+}
+
+func (e *DecodeError) Error() string        { return "protoflow: failed to decode " + e.Format + " payload" }
+func (e *DecodeError) Unwrap() error        { return e.Err }
+func (e *DecodeError) Is(target error) bool { return target == ErrUnprocessable }

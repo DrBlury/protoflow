@@ -17,9 +17,10 @@ func RegisterJSONHandler[T any, O any](svc *Service, cfg handlerpkg.JSONHandlerR
 	}
 
 	return svc.registerHandler(handlerRegistration{
-		Name:         cfg.Name,
-		ConsumeQueue: cfg.ConsumeQueue,
-		PublishQueue: cfg.PublishQueue,
-		Handler:      wrapped,
+		Name:                cfg.Name,
+		ConsumeQueue:        cfg.ConsumeQueue,
+		PublishQueue:        cfg.PublishQueue,
+		Handler:             wrapped,
+		skipProtoValidation: true,
 	})
 }

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	errspkg "github.com/drblury/protoflow/internal/runtime/errors"
 )
 
 // Handler return error types for CloudEvents processing.
@@ -24,7 +26,7 @@ var (
 
 	// ErrUnprocessable signals that the message is permanently invalid and cannot
 	// be processed. It will be sent to DLQ with the unprocessable flag.
-	ErrUnprocessable = errors.New("protoflow: unprocessable message")
+	ErrUnprocessable = errspkg.ErrUnprocessable
 )
 
 // RetryAfterError signals that a message should be retried after a specific delay.

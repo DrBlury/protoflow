@@ -42,8 +42,9 @@ func checkForwarding(t *testing.T, cfg *configpkg.Config) {
 	// Handler invocations may overlap on a broken implementation. Keep the
 	// observations in a buffered channel until shutdown.
 	type attempt struct {
-		number int
-		when   time.Time
+		number             int
+		when               time.Time
+		contextID, eventID string
 	}
 	attempts := make(chan attempt, 16)
 	err = RegisterCloudEventsHandler(s, CloudEventsHandlerRegistration{
@@ -51,7 +52,7 @@ func checkForwarding(t *testing.T, cfg *configpkg.Config) {
 		Handler: func(ctx context.Context, e ce.Event) error {
 			n := ce.GetAttempt(e)
 			select {
-			case attempts <- attempt{n, time.Now()}:
+			case attempts <- attempt{n, time.Now(), CorrelationIDFromContext(ctx), ce.GetCorrelationID(e)}:
 			case <-ctx.Done():
 				return ctx.Err()
 			}
@@ -70,7 +71,7 @@ func checkForwarding(t *testing.T, cfg *configpkg.Config) {
 	})
 	require.NoError(t, err)
 	done := startTestService(t, s)
-	require.NoError(t, s.PublishEvent(t.Context(), evt))
+	require.NoError(t, s.PublishEvent(ContextWithCorrelationID(t.Context(), "request-24"), evt))
 	select {
 	case msg := <-forwarded:
 		dlq := tryFromWatermillMessage(msg)
@@ -81,12 +82,16 @@ func checkForwarding(t *testing.T, cfg *configpkg.Config) {
 		require.Equal(t, evt.Type, ce.GetOriginalTopic(dlq))
 		require.Equal(t, 3, ce.GetAttempt(dlq))
 		require.Zero(t, ce.GetDelay(dlq))
+		require.Equal(t, "request-24", ce.GetCorrelationID(dlq))
+		require.Equal(t, "request-24", messageCorrelation(msg))
 	case <-time.After(6 * time.Second):
 		t.Fatal("expected an event on the dead-letter topic")
 	}
 	stopTestService(t, s, done)
 	close(attempts)
 	for a := range attempts {
+		require.Equal(t, "request-24", a.contextID)
+		require.Equal(t, "request-24", a.eventID)
 		calls = append(calls, a.number)
 		if a.number == 2 {
 			second = a.when
@@ -98,6 +103,7 @@ func checkForwarding(t *testing.T, cfg *configpkg.Config) {
 	require.Equal(t, []int{1, 2, 3}, calls)
 	require.Equal(t, 9, ce.GetMaxAttempts(evt))
 	require.False(t, ce.IsDeadLetter(evt))
+	require.Empty(t, ce.GetCorrelationID(evt))
 }
 
 func TestRetriesStopOnCancellation(t *testing.T) {
@@ -114,4 +120,49 @@ func TestRetriesStopOnCancellation(t *testing.T) {
 	_, err := h(msg)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 1, calls)
+}
+
+func TestPoisonForwarding(t *testing.T) {
+	for _, system := range []string{"channel", "sqlite", "postgres"} {
+		t.Run(system, func(t *testing.T) {
+			topic := "invalid." + NewEventID()
+			cfg := &configpkg.Config{
+				PubSubSystem: system, PoisonQueue: topic + ".poison",
+				SQLiteFile:  filepath.Join(t.TempDir(), "poison.db"),
+				PostgresURL: os.Getenv("PROTOFLOW_TEST_POSTGRES_URL"),
+			}
+			if system == "postgres" && cfg.PostgresURL == "" {
+				t.Skip("set PROTOFLOW_TEST_POSTGRES_URL to a disposable database")
+			}
+			svc, err := TryNewService(cfg, newTestLogger(), t.Context(), ServiceDependencies{})
+			require.NoError(t, err)
+			defer svc.Stop()
+			require.NoError(t, RegisterMessageHandler(svc, MessageHandlerRegistration{
+				Name: "reject", ConsumeQueue: topic,
+				Handler: func(*message.Message) ([]*message.Message, error) { return nil, ce.ErrUnprocessable },
+			}))
+			received := make(chan *message.Message, 2)
+			require.NoError(t, RegisterMessageHandler(svc, MessageHandlerRegistration{
+				Name: "inspect", ConsumeQueue: cfg.PoisonQueue,
+				Handler: func(msg *message.Message) ([]*message.Message, error) { received <- msg.Copy(); return nil, nil },
+			}))
+			done := startTestService(t, svc)
+			source := message.NewMessage(NewEventID(), []byte("original"))
+			source.Metadata.Set("protoflow_delay", "10ms")
+			require.NoError(t, svc.Publish(ContextWithCorrelationID(t.Context(), "request-61"), topic, source))
+			select {
+			case got := <-received:
+				require.NotEqual(t, source.UUID, got.UUID)
+				require.Equal(t, source.UUID, got.Metadata.Get("protoflow_original_uuid"))
+				require.Equal(t, topic, got.Metadata.Get("topic_poisoned"))
+				require.Equal(t, "reject", got.Metadata.Get("handler_poisoned"))
+				require.Equal(t, "request-61", messageCorrelation(got))
+				require.Empty(t, got.Metadata.Get("protoflow_delay"))
+				require.Equal(t, source.Payload, got.Payload)
+			case <-time.After(3 * time.Second):
+				t.Fatal("missing poison delivery")
+			}
+			stopTestService(t, svc, done)
+		})
+	}
 }

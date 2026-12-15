@@ -94,7 +94,7 @@ func BuildProtoHandler[T proto.Message](prototype T, handler ProtoMessageHandler
 		}
 
 		if err := protojson.Unmarshal(msg.Payload, typed); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal %T payload: %w", prototype, err)
+			return nil, &errspkg.DecodeError{Format: "protobuf", Err: err}
 		}
 
 		ctx := ProtoMessageContext[T]{
@@ -112,7 +112,7 @@ func BuildProtoHandler[T proto.Message](prototype T, handler ProtoMessageHandler
 
 		if validate != nil {
 			for _, out := range outgoing {
-				if out.Message == nil {
+				if isNilProto(out.Message) {
 					return nil, errors.New("proto handler emitted nil message")
 				}
 				if err := validate(out.Message); err != nil {
@@ -188,7 +188,11 @@ func convertProtoOutputs(outputs []ProtoMessageOutput, fallback metadatapkg.Meta
 }
 
 func isNilProto[T proto.Message](prototype T) bool {
-	msg := proto.Message(prototype)
+	return IsNilPayload(prototype)
+}
+
+// IsNilPayload checks typed nil values before marshaling or validation.
+func IsNilPayload(msg any) bool {
 	if msg == nil {
 		return true
 	}

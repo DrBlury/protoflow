@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/ThreeDotsLabs/watermill/message"
@@ -27,7 +26,7 @@ type Producer interface {
 // NewMessageFromProto converts the provided proto message into a Watermill message with
 // the standard metadata required by the event pipeline.
 func NewMessageFromProto(event proto.Message, metadata metadatapkg.Metadata) (*message.Message, error) {
-	if event == nil {
+	if handlerpkg.IsNilPayload(event) {
 		return nil, errspkg.ErrEventPayloadRequired
 	}
 
@@ -56,9 +55,10 @@ func PublishProto(ctx context.Context, publisher message.Publisher, topic string
 		return err
 	}
 
-	if ctx != nil {
-		msg.SetContext(ctx)
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
+	attachPublishContext(ctx, msg)
 
 	return publisher.Publish(topic, msg)
 }
@@ -67,7 +67,29 @@ func PublishProto(ctx context.Context, publisher message.Publisher, topic string
 // create events without touching the internal Watermill APIs directly.
 func (s *Service) PublishProto(ctx context.Context, topic string, event proto.Message, metadata metadatapkg.Metadata) error {
 	if s == nil {
-		return errors.New("event service is nil")
+		return errspkg.ErrServiceRequired
 	}
-	return PublishProto(ctx, s.publisher, topic, event, metadata)
+	msg, err := NewMessageFromProto(event, metadata)
+	if err != nil {
+		return err
+	}
+	return s.Publish(ctx, topic, msg)
+}
+
+// JSONProducer emits plain JSON payloads without a CloudEvents envelope.
+type JSONProducer interface {
+	PublishJSON(ctx context.Context, topic string, value any, metadata metadatapkg.Metadata) error
+}
+
+// PublishJSON sends a JSON message for RegisterJSONHandler. A correlation ID
+// in metadata takes priority over an ID attached to ctx.
+func (s *Service) PublishJSON(ctx context.Context, topic string, value any, metadata metadatapkg.Metadata) error {
+	if s == nil {
+		return errspkg.ErrServiceRequired
+	}
+	msg, err := handlerpkg.NewMessageFromJSON(value, metadata)
+	if err != nil {
+		return err
+	}
+	return s.Publish(ctx, topic, msg)
 }

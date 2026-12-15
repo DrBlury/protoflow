@@ -68,28 +68,29 @@ func checkDelivery(t *testing.T, cfg *protoflow.Config) {
 	require.NoError(t, err)
 	defer svc.Stop()
 	topic := "orders." + protoflow.NewEventID() + ".created"
-	received := make(chan *message.Message, 1)
+	type delivery struct {
+		msg *message.Message
+		id  string
+	}
+	received := make(chan delivery, 1)
 	err = protoflow.RegisterMessageHandler(svc, protoflow.MessageHandlerRegistration{
 		Name: "invoice", ConsumeQueue: topic, Handler: func(msg *message.Message) ([]*message.Message, error) {
-			received <- msg.Copy()
+			received <- delivery{msg.Copy(), protoflow.CorrelationIDFromContext(msg.Context())}
 			return nil, nil
 		},
 	})
 	require.NoError(t, err)
 	done := make(chan error, 1)
 	go func() { done <- svc.Start(ctx) }()
-	select {
-	case <-svc.Running():
-	case err := <-done:
-		t.Fatalf("broker startup failed: %v", err)
-	case <-ctx.Done():
-		t.Fatal("startup timeout")
-	}
+	require.NoError(t, svc.WaitReady(ctx))
 	msg := message.NewMessage(protoflow.NewEventID(), []byte(`{"id":"business-id"}`))
 	msg.Metadata.Set("origin", "store")
-	require.NoError(t, svc.Publish(ctx, topic, msg))
+	require.NoError(t, svc.Publish(protoflow.ContextWithCorrelationID(ctx, "http-request"), topic, msg))
 	select {
-	case got := <-received:
+	case receipt := <-received:
+		got := receipt.msg
+		require.Equal(t, "http-request", receipt.id)
+		require.Equal(t, "http-request", got.Metadata.Get(protoflow.MetadataKeyCorrelationID))
 		require.Equal(t, msg.UUID, got.UUID)
 		require.Equal(t, msg.Payload, got.Payload)
 		require.Equal(t, "store", got.Metadata.Get("origin"))

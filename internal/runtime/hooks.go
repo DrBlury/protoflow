@@ -1,7 +1,9 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/ThreeDotsLabs/watermill/message"
@@ -109,31 +111,24 @@ func jobHooksMiddleware(hooks JobHooks) message.HandlerMiddleware {
 		return func(msg *message.Message) ([]*message.Message, error) {
 			startTime := time.Now()
 
-			// Extract retry count from metadata if available
-			retryCount := 0
-			if retryStr := msg.Metadata.Get("protoflow_retry_count"); retryStr != "" {
-				// Parse retry count if present
-				for i := 0; i < len(retryStr); i++ {
-					if retryStr[i] >= '0' && retryStr[i] <= '9' {
-						retryCount = retryCount*10 + int(retryStr[i]-'0')
-					}
-				}
+			// The router supplies the authoritative handler name and topic.
+			// Retain legacy metadata fallbacks for standalone middleware.
+			retryCount, err := strconv.Atoi(msg.Metadata.Get("protoflow_retry_count"))
+			if err != nil || retryCount < 0 {
+				retryCount = 0
+			}
+			if attempt, ok := msg.Context().Value(retryAttemptKey{}).(int); ok {
+				retryCount = attempt
 			}
 
 			jobCtx := JobContext{
+				HandlerName: cmp.Or(message.HandlerNameFromCtx(msg.Context()), msg.Metadata.Get("protoflow_handler")),
+				Topic:       cmp.Or(message.SubscribeTopicFromCtx(msg.Context()), msg.Metadata.Get("protoflow_topic")),
 				MessageUUID: msg.UUID,
 				Metadata:    msg.Metadata,
 				Context:     msg.Context(),
 				StartedAt:   startTime,
 				RetryCount:  retryCount,
-			}
-
-			// Extract handler name from metadata if available
-			if handlerName := msg.Metadata.Get("protoflow_handler"); handlerName != "" {
-				jobCtx.HandlerName = handlerName
-			}
-			if topic := msg.Metadata.Get("protoflow_topic"); topic != "" {
-				jobCtx.Topic = topic
 			}
 
 			// Call OnJobStart hook

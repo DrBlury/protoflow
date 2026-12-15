@@ -415,3 +415,21 @@ func TestEventRoundTrip(t *testing.T) {
 	assert.Equal(t, original.ID, decoded.ID)
 	assert.WithinDuration(t, original.Time, decoded.Time, time.Second)
 }
+
+func TestEventDecodeIsolation(t *testing.T) {
+	original := New("orders.created", "api", nil)
+	first := original.WithExtension("trace", "first").WithSubject("subject")
+	require.Empty(t, original.Extensions)
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"second","data":{"id":"A-1042"}}`), &first))
+	require.Empty(t, first.Extensions)
+	require.Empty(t, first.Subject)
+	require.Empty(t, first.Source)
+	require.Error(t, first.Validate())
+	var payload struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, first.UnmarshalData(&payload))
+	require.Equal(t, "A-1042", payload.ID)
+	require.Error(t, json.Unmarshal([]byte(`{"id":"third","time":false}`), &first))
+	require.Equal(t, "second", first.ID)
+}

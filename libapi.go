@@ -42,7 +42,8 @@ type (
 	MiddlewareRegistration = runtimepkg.MiddlewareRegistration
 	RetryMiddlewareConfig  = runtimepkg.RetryMiddlewareConfig
 
-	Producer = runtimepkg.Producer
+	Producer     = runtimepkg.Producer
+	JSONProducer = runtimepkg.JSONProducer
 
 	Metadata = metadatapkg.Metadata
 
@@ -55,6 +56,7 @@ type (
 
 	HandlerInfo           = runtimepkg.HandlerInfo
 	HandlerStats          = runtimepkg.HandlerStats
+	DecodeError           = errspkg.DecodeError
 	ConfigValidationError = errspkg.ConfigValidationError
 
 	// Job lifecycle hooks
@@ -90,6 +92,11 @@ type (
 )
 
 var (
+	ContextWithCorrelationID = runtimepkg.ContextWithCorrelationID
+	CorrelationIDFromContext = runtimepkg.CorrelationIDFromContext
+	NewMessageFromJSON       = handlerpkg.NewMessageFromJSON
+	NewMessageFromProto      = runtimepkg.NewMessageFromProto
+
 	NewService     = runtimepkg.NewService
 	TryNewService  = runtimepkg.TryNewService
 	ValidateConfig = configpkg.ValidateConfig
@@ -105,6 +112,7 @@ var (
 	TracerMiddleware        = runtimepkg.TracerMiddleware
 	MetricsMiddleware       = runtimepkg.MetricsMiddleware
 	RetryMiddleware         = runtimepkg.RetryMiddleware
+	PoisonQueueWithMetrics  = runtimepkg.PoisonQueueWithMetrics
 	PoisonQueueMiddleware   = runtimepkg.PoisonQueueMiddleware
 	RecovererMiddleware     = runtimepkg.RecovererMiddleware
 
@@ -193,6 +201,10 @@ var (
 	Encode        = jsoncodec.Encode
 	Decode        = jsoncodec.Decode
 
+	ErrServiceNotReady             = errspkg.ErrServiceNotReady
+	ErrServiceStopped              = errspkg.ErrServiceStopped
+	ErrServiceStarted              = errspkg.ErrServiceStarted
+	ErrSubscriberRequired          = errspkg.ErrSubscriberRequired
 	ErrServiceRequired             = errspkg.ErrServiceRequired
 	ErrHandlerRequired             = errspkg.ErrHandlerRequired
 	ErrConsumeQueueRequired        = errspkg.ErrConsumeQueueRequired
@@ -218,6 +230,7 @@ var (
 // Metadata keys - use these constants for standard metadata fields.
 const (
 	MetadataKeyCorrelationID = handlerpkg.MetadataKeyCorrelationID
+	MetadataKeyOriginalUUID  = handlerpkg.MetadataKeyOriginalUUID
 	MetadataKeyEventSchema   = handlerpkg.MetadataKeyEventSchema
 	MetadataKeyQueueDepth    = handlerpkg.MetadataKeyQueueDepth
 	MetadataKeyEnqueuedAt    = handlerpkg.MetadataKeyEnqueuedAt

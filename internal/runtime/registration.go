@@ -8,16 +8,18 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	errspkg "github.com/drblury/protoflow/internal/runtime/errors"
+	handlerpkg "github.com/drblury/protoflow/internal/runtime/handlers"
 )
 
 type handlerRegistration struct {
-	Name               string
-	ConsumeQueue       string
-	Subscriber         message.Subscriber
-	PublishQueue       string
-	Publisher          message.Publisher
-	Handler            message.HandlerFunc
-	consumeMessageType proto.Message
+	Name                string
+	ConsumeQueue        string
+	Subscriber          message.Subscriber
+	PublishQueue        string
+	Publisher           message.Publisher
+	Handler             message.HandlerFunc
+	consumeMessageType  proto.Message
+	skipProtoValidation bool
 }
 
 // MessageHandlerRegistration wires a raw Watermill handler without typed helpers.
@@ -53,6 +55,25 @@ func (s *Service) registerHandler(cfg handlerRegistration) error {
 	if cfg.ConsumeQueue == "" {
 		return errspkg.ErrConsumeQueueRequired
 	}
+	if err := s.bindTransport(&cfg); err != nil {
+		return err
+	}
+	if cfg.consumeMessageType != nil && cfg.Name == "" {
+		cfg.Name = fmt.Sprintf("%T-Handler", cfg.consumeMessageType)
+	}
+	if cfg.Name == "" {
+		return errspkg.ErrHandlerNameRequired
+	}
+
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if err := s.registrationError(); err != nil {
+		return err
+	}
+	return s.addHandler(cfg)
+}
+
+func (s *Service) bindTransport(cfg *handlerRegistration) error {
 	if cfg.Subscriber == nil {
 		cfg.Subscriber = s.subscriber
 		if s.subscriber != nil && (s.closeSubscriber != nil || s.closePublisher != nil) {
@@ -65,16 +86,16 @@ func (s *Service) registerHandler(cfg handlerRegistration) error {
 			cfg.Publisher = ownedPublisher{s.publisher}
 		}
 	}
-	if cfg.consumeMessageType != nil {
-		s.registerProtoType(cfg.consumeMessageType)
-		if cfg.Name == "" {
-			cfg.Name = fmt.Sprintf("%T-Handler", cfg.consumeMessageType)
-		}
+	if cfg.Subscriber == nil {
+		return errspkg.ErrSubscriberRequired
 	}
-	if cfg.Name == "" {
-		return errspkg.ErrHandlerNameRequired
+	if cfg.PublishQueue != "" && cfg.Publisher == nil {
+		return errspkg.ErrPublisherRequired
 	}
+	return nil
+}
 
+func (s *Service) addHandler(cfg handlerRegistration) error {
 	stats := newHandlerStats(cfg.Name, cfg.ConsumeQueue, cfg.PublishQueue, s.getResourceTracker())
 	info := &HandlerInfo{
 		Name:         cfg.Name,
@@ -90,6 +111,7 @@ func (s *Service) registerHandler(cfg handlerRegistration) error {
 			return fmt.Errorf("protoflow: handler %q already registered", cfg.Name)
 		}
 	}
+	s.registerHandlerSchema(cfg)
 	s.handlers = append(s.handlers, info)
 
 	cfg.Handler = wrapHandlerWithStats(cfg.Handler, stats, s.getErrorClassifier())
@@ -104,6 +126,40 @@ func (s *Service) registerHandler(cfg handlerRegistration) error {
 	)
 
 	return nil
+}
+
+func (s *Service) registerHandlerSchema(cfg handlerRegistration) {
+	if cfg.consumeMessageType == nil && !cfg.skipProtoValidation {
+		return
+	}
+	s.protoRegistryMu.Lock()
+	defer s.protoRegistryMu.Unlock()
+	if s.handlerPrototypes == nil {
+		s.handlerPrototypes = make(map[string]func() proto.Message)
+	}
+	if cfg.skipProtoValidation {
+		s.handlerPrototypes[cfg.Name] = nil
+		return
+	}
+	msg := cfg.consumeMessageType
+	factory := func() proto.Message { return msg.ProtoReflect().New().Interface() }
+	s.handlerPrototypes[cfg.Name] = factory
+	s.protoRegistry[fmt.Sprintf("%T", msg)] = factory
+}
+
+// validationSchema selects the receiver's registered protobuf type even if
+// a remote producer omitted its Go type name or encoded JSON directly.
+func (s *Service) validationSchema(msg *message.Message) (string, func() proto.Message) {
+	s.protoRegistryMu.RLock()
+	defer s.protoRegistryMu.RUnlock()
+	eventType := msg.Metadata.Get(handlerpkg.MetadataKeyEventSchema)
+	if factory, typed := s.handlerPrototypes[message.HandlerNameFromCtx(msg.Context())]; typed {
+		if factory == nil {
+			return "", nil
+		}
+		return eventType, factory
+	}
+	return eventType, s.protoRegistry[eventType]
 }
 
 // RegisterProtoMessage exposes a proto message type for validation without registering a handler.

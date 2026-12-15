@@ -157,7 +157,7 @@ func TestPoisonMiddlewareWithFilter(t *testing.T) {
 		Conf:      &configpkg.Config{PoisonQueue: "poison"},
 		publisher: &testPublisher{},
 	}
-	mw, err := svc.poisonMiddlewareWithFilter(func(err error) bool { return true })
+	mw, err := svc.poisonMiddlewareWithFilter(func(err error) bool { return true }, nil)
 	if err != nil {
 		t.Fatalf("unexpected error creating poison middleware: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestPoisonMiddlewareWithFilter(t *testing.T) {
 
 	t.Run("returns error when middleware creation fails", func(t *testing.T) {
 		svc := &Service{Conf: &configpkg.Config{}, publisher: nil}
-		if _, err := svc.poisonMiddlewareWithFilter(func(error) bool { return false }); err == nil {
+		if _, err := svc.poisonMiddlewareWithFilter(func(error) bool { return false }, nil); err == nil {
 			t.Fatal("expected error when poison queue misconfigured")
 		}
 	})
@@ -325,7 +325,7 @@ func testOutboxMiddlewareEmptyOutgoing(t *testing.T) {
 
 func TestPoisonQueueMiddlewareFailure(t *testing.T) {
 	svc := &Service{} // Conf is nil
-	mw, err := svc.poisonMiddlewareWithFilter(nil)
+	mw, err := svc.poisonMiddlewareWithFilter(nil, nil)
 	if err == nil {
 		t.Fatal("expected error when config is nil")
 	}
@@ -336,7 +336,7 @@ func TestPoisonQueueMiddlewareFailure(t *testing.T) {
 
 func TestPoisonQueueMiddlewarePublisherMissing(t *testing.T) {
 	svc := &Service{Conf: &configpkg.Config{PoisonQueue: "poison"}}
-	mw, err := svc.poisonMiddlewareWithFilter(nil)
+	mw, err := svc.poisonMiddlewareWithFilter(nil, nil)
 	if err == nil {
 		t.Fatal("expected error when publisher is nil")
 	}
@@ -595,7 +595,7 @@ func TestPoisonQueueMiddleware_EmptyTopic(t *testing.T) {
 		Conf:      &configpkg.Config{PoisonQueue: ""},
 		publisher: &testPublisher{},
 	}
-	_, err := svc.poisonMiddlewareWithFilter(nil)
+	_, err := svc.poisonMiddlewareWithFilter(nil, nil)
 	if err == nil {
 		t.Fatal("expected error for empty poison queue topic")
 	}

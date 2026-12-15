@@ -6,7 +6,10 @@ const (
 	// MetadataKeyCorrelationID tracks related messages across services.
 	MetadataKeyCorrelationID = "correlation_id"
 
-	// MetadataKeyEventSchema identifies the proto message type.
+	// MetadataKeyOriginalUUID identifies the delivery forwarded to a poison queue.
+	MetadataKeyOriginalUUID = "protoflow_original_uuid"
+
+	// MetadataKeyEventSchema identifies the JSON or proto message type.
 	MetadataKeyEventSchema = "event_message_schema"
 
 	// MetadataKeyQueueDepth indicates queue depth at time of enqueue.

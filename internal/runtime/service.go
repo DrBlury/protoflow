@@ -63,8 +63,11 @@ type Service struct {
 	validator ProtoValidator
 	outbox    OutboxStore
 
-	protoRegistry   map[string]func() proto.Message
-	protoRegistryMu sync.RWMutex
+	protoRegistry map[string]func() proto.Message
+	// A nil factory denotes a JSON or CloudEvents handler. An absent key
+	// keeps the metadata-based lookup for raw Watermill handlers.
+	handlerPrototypes map[string]func() proto.Message
+	protoRegistryMu   sync.RWMutex
 
 	handlers   []*HandlerInfo
 	handlersMu sync.RWMutex
@@ -72,6 +75,9 @@ type Service struct {
 	httpServers                     map[int]*http.ServeMux
 	runningServers                  []*http.Server
 	httpServersMu                   sync.Mutex
+	lifecycleMu                     sync.Mutex
+	stoppedCh                       chan struct{}
+	stopCause                       error
 	httpCtx                         context.Context
 	httpCancel                      context.CancelFunc
 	webUIOnce                       sync.Once
@@ -166,15 +172,15 @@ func (s *Service) Running() <-chan struct{} { return s.router.Running() }
 func (s *Service) Start(parent context.Context) (result error) {
 	ctx, cancel := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	s.httpServersMu.Lock()
-	if s.httpCancel != nil || s.stopped {
-		s.httpServersMu.Unlock()
-		return errors.New("protoflow: service has already been started or stopped")
+	s.lifecycleMu.Lock()
+	if err := s.registrationError(); err != nil {
+		s.lifecycleMu.Unlock()
+		return err
 	}
 	s.httpCtx, s.httpCancel = ctx, cancel
-	s.httpServersMu.Unlock()
+	s.lifecycleMu.Unlock()
 	defer func() {
-		s.Stop()
+		s.stop(result)
 		result = errors.Join(result, s.releaseTransport())
 	}()
 	if err := ctx.Err(); err != nil {
@@ -215,10 +221,20 @@ func (s *Service) runRouter(ctx context.Context) error {
 // call concurrently. Wait for Start to return before releasing dependencies.
 // If Start was never called, Stop releases the transport and prevents startup.
 func (s *Service) Stop() {
-	s.httpServersMu.Lock()
+	s.stop(nil)
+}
+
+func (s *Service) stop(cause error) {
+	s.lifecycleMu.Lock()
 	cancel := s.httpCancel
-	s.stopped = true
-	s.httpServersMu.Unlock()
+	if !s.stopped {
+		s.stopped = true
+		s.stopCause = cause
+		if s.stoppedCh != nil {
+			close(s.stoppedCh)
+		}
+	}
+	s.lifecycleMu.Unlock()
 	if cancel != nil {
 		cancel()
 	} else if err := s.releaseTransport(); err != nil {
@@ -274,13 +290,22 @@ func (s *Service) Publish(ctx context.Context, topic string, msgs ...*message.Me
 	if topic == "" {
 		return errspkg.ErrTopicRequired
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	s.lifecycleMu.Lock()
+	err := s.stoppedError()
+	s.lifecycleMu.Unlock()
+	if err != nil {
+		return err
+	}
 	for _, msg := range msgs {
 		if msg == nil {
 			return errors.New("protoflow: cannot publish a nil message")
 		}
-		if ctx != nil {
-			msg.SetContext(ctx)
-		}
+	}
+	for _, msg := range msgs {
+		attachPublishContext(ctx, msg)
 	}
 	return s.publisher.Publish(topic, msgs...)
 }

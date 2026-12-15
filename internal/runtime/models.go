@@ -13,6 +13,7 @@ import (
 
 	"github.com/ThreeDotsLabs/watermill/message"
 
+	errspkg "github.com/drblury/protoflow/internal/runtime/errors"
 	handlerpkg "github.com/drblury/protoflow/internal/runtime/handlers"
 )
 
@@ -27,7 +28,16 @@ type UnprocessableEventError struct {
 	err          error
 }
 
+func (e *UnprocessableEventError) Unwrap() error { return e.err }
+
+func (e *UnprocessableEventError) Is(target error) bool {
+	return target == errspkg.ErrUnprocessable
+}
+
 func (e *UnprocessableEventError) Error() string {
+	if e.err == nil {
+		return errspkg.ErrUnprocessable.Error()
+	}
 	return "unprocessable event: " + e.eventMessage + " error: " + e.err.Error()
 }
 
@@ -472,8 +482,7 @@ func defaultErrorClassifier(err error) ErrorCategory {
 	if err == nil {
 		return ErrorCategoryNone
 	}
-	var unprocessable *UnprocessableEventError
-	if errors.As(err, &unprocessable) {
+	if unprocessable(err) {
 		return ErrorCategoryValidation
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {

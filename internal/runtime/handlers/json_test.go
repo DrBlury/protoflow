@@ -201,3 +201,20 @@ type jsonOutgoing struct {
 	ID        int       `json:"id"`
 	Processed time.Time `json:"processed"`
 }
+
+func TestJSONOutputsAcceptScalarZeroValues(t *testing.T) {
+	for _, tc := range []struct {
+		value any
+		want  string
+	}{
+		{false, "false"}, {0, "0"}, {"", `""`}, {struct{}{}, "{}"},
+	} {
+		outputs, err := convertJSONOutputs([]JSONMessageOutput[any]{{Message: tc.value}}, nil)
+		if err != nil || len(outputs) != 1 || string(outputs[0].Payload) != tc.want {
+			t.Fatalf("value %v produced %v, %v", tc.value, outputs, err)
+		}
+	}
+	if _, err := convertJSONOutputs([]JSONMessageOutput[any]{{Message: nil}}, nil); err == nil {
+		t.Fatal("nil interface should return an error")
+	}
+}

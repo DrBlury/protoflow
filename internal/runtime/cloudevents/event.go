@@ -104,6 +104,7 @@ func (e Event) WithDataSchema(schema string) Event {
 
 // WithExtension sets an extension attribute and returns the event.
 func (e Event) WithExtension(key string, value any) Event {
+	e = e.Clone()
 	if e.Extensions == nil {
 		e.Extensions = make(map[string]any)
 	}
@@ -240,7 +241,24 @@ func (e Event) Validate() error {
 	return nil
 }
 
-// Clone creates a deep copy of the event.
+// UnmarshalData decodes JSON event data into a non-nil pointer. For binary
+// events use DataBase64 explicitly. Use strings for opaque numeric IDs.
+func (e Event) UnmarshalData(dst any) error {
+	if e.DataBase64 != nil {
+		return fmt.Errorf("base64 data not supported, use DataBase64 directly")
+	}
+	if e.Data == nil {
+		return fmt.Errorf("event has no data")
+	}
+	payload, err := json.Marshal(e.Data)
+	if err != nil {
+		return fmt.Errorf("failed to marshal event data: %w", err)
+	}
+	return json.Unmarshal(payload, dst)
+}
+
+// Clone copies the optional attributes and extension map. Data and nested
+// extension values remain shared and should be treated as immutable.
 func (e Event) Clone() Event {
 	cloned := e
 
@@ -320,14 +338,17 @@ func (e *Event) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	// Parse required and optional attributes
-	if err := e.unmarshalRequiredAttrs(m); err != nil {
+	// Decode atomically. Reusing an Event must not leak attributes from
+	// an earlier delivery or expose partial state after a failed decode.
+	var decoded Event
+	if err := decoded.unmarshalRequiredAttrs(m); err != nil {
 		return err
 	}
-	if err := e.unmarshalOptionalAttrs(m); err != nil {
+	if err := decoded.unmarshalOptionalAttrs(m); err != nil {
 		return err
 	}
-	e.unmarshalExtensions(m)
+	decoded.unmarshalExtensions(m)
+	*e = decoded
 
 	return nil
 }

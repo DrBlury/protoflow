@@ -53,7 +53,7 @@ func BuildJSONHandler[T any, O any](handler JSONMessageHandler[T, O], logger log
 		typed := prototypeFactory()
 
 		if err := jsoncodec.Unmarshal(msg.Payload, typed); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal JSON payload: %w", err)
+			return nil, &errspkg.DecodeError{Format: "JSON", Err: err}
 		}
 
 		ctx := JSONMessageContext[T]{
@@ -96,29 +96,35 @@ func convertJSONOutputs[T any](outputs []JSONMessageOutput[T], fallback metadata
 
 	result := make([]*message.Message, len(outputs))
 	for i, out := range outputs {
-		if reflect.ValueOf(out.Message).IsZero() {
-			return nil, errors.New("json handler emitted zero-value message")
-		}
-
-		payload, err := jsoncodec.Marshal(out.Message)
-		if err != nil {
-			return nil, err
-		}
 
 		metadata := out.Metadata
 		if metadata == nil {
 			metadata = fallback
 		}
-		if metadata == nil {
-			metadata = metadatapkg.Metadata{}
+		msg, err := NewMessageFromJSON(out.Message, metadata)
+		if errors.Is(err, errspkg.ErrEventPayloadRequired) {
+			return nil, errors.New("json handler emitted zero-value message")
 		}
-		metadata = metadata.Clone()
-		metadata["event_message_schema"] = fmt.Sprintf("%T", out.Message)
-
-		msg := message.NewMessage(idspkg.CreateULID(), payload)
-		msg.Metadata = metadatapkg.ToWatermill(metadata)
+		if err != nil {
+			return nil, err
+		}
 		result[i] = msg
 	}
-
 	return result, nil
+}
+
+// NewMessageFromJSON builds a Watermill message with a fresh ID and its own
+// copy of metadata. Valid JSON values include false, 0 and the empty string.
+func NewMessageFromJSON(value any, metadata metadatapkg.Metadata) (*message.Message, error) {
+	if IsNilPayload(value) {
+		return nil, errspkg.ErrEventPayloadRequired
+	}
+	payload, err := jsoncodec.Marshal(value)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal JSON event: %w", err)
+	}
+	msg := message.NewMessage(idspkg.CreateULID(), payload)
+	msg.Metadata = metadatapkg.ToWatermill(metadata)
+	msg.Metadata.Set(MetadataKeyEventSchema, fmt.Sprintf("%T", value))
+	return msg, nil
 }
