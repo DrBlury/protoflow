@@ -1,4 +1,9 @@
-# ![Protoflow](assets/banner.jpg)
+<h1 align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/banner.jpg">
+    <img src="assets/banner.gif" width="100%" alt="Protoflow · A folded kingfisher flies alongside a stream of messages">
+  </picture>
+</h1>
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/drblury/protoflow.svg)](https://pkg.go.dev/github.com/drblury/protoflow)
 [![CI](https://github.com/DrBlury/protoflow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DrBlury/protoflow/actions/workflows/ci.yml)
@@ -132,6 +137,8 @@ See [configuration and delivery settings](docs/configuration/README.md) for retr
 - [Configuration](docs/configuration/README.md) describes transports, timeouts, retries and custom middleware.
 - [Development](docs/development/README.md) lists the Go and Task commands. The [broker suite](scripts/test-brokers.sh) runs with disposable PostgreSQL and NATS containers.
 - [Contributing](CONTRIBUTING.md) explains how to test a change, keep credentials out of logs and review delivery guarantees.
+
+- [Draw the kingfisher](tools/banner) explains the 3D model, the custom renderer and the animated banner.
 
 ## License
 

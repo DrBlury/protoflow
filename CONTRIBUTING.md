@@ -39,6 +39,12 @@ Keep existing interfaces implementable by downstream applications. A separate na
 5. **Protect payloads.** Keep tokens, cookies, connection strings and full request bodies out of logs, fixtures, error text and forwarded headers. Limit metric labels to stable handler names and topics. Use an allowlist for outgoing metadata.
 6. **Keep tests isolated.** Use temporary directories, ephemeral loopback ports and unique topics. Never target a shared database or remove a stream you did not create. Run `scripts/test-brokers.sh` for changes that affect delivery, subscriptions or acknowledgment. For connection-aware transports, verify independent publisher and subscriber loss, temporary reconnection and permanent shutdown. A readiness check must not block or open a second connection.
 
+### Check a journal consumer
+
+Use the [warehouse exercise](docs/command-journal.md#follow-a-real-warehouse-order) after changes to ordering, relay timing or retry handling. In the generated module, run `go work init . /absolute/path/to/protoflow` before `hatch dev` to use your checkout. The command should run in a new directory without an existing workspace. Keep that file local.
+
+In a test, let two clients compete for a last unit. Expect one reservation and one rejection, then retry both keys after a restart. Confirm the same operation IDs, a continuous per-scope history and exactly one unit on hold. Separate expected rejections from unavailable dependencies or a corrupt projection. The latter must stop the decision so a retry can succeed after repair.
+
 ## Submit a change
 
 Describe the behavior before and after the patch, any migration needed and the exact checks you ran. Distinguish skipped providers from passing integration tests. Update the public example, documentation and tests in the same change. For integration work, include the resolved Protoflow revision and the matching Hatch or APIWeaver revision.

@@ -11,6 +11,20 @@ scripts/test-brokers.sh -shuffle=on -v ./journal
 
 The second command starts disposable PostgreSQL and NATS containers. The [relay tests](../journal/relay_test.go) simulate lost deliveries, temporary publisher errors and a restart. The [concurrency tests](../journal/journal_test.go) exercise duplicate submissions and competing consumers.
 
+## Follow a real warehouse order
+
+With [Hatch](https://github.com/DrBlury/hatch) installed, generate the inventory scenario in an empty directory.
+
+```sh
+hatch init warehouse --scenario inventory
+cd warehouse
+hatch dev
+```
+
+In a second terminal in `warehouse`, run `hatch exercise --scope night-shift`. The client sends commands through APIWeaver and waits for each Protoflow decision. One reservation asks for more cables than the warehouse has. The entire reservation fails, so a later order can use the hubs. Read the resulting state and decisions with `hatch request /warehouses/night-shift` and `hatch request /warehouses/night-shift/history`. Restart the service and run `hatch exercise --check night-shift`. The second check only reads.
+
+To exercise JetStream and PostgreSQL instead, start a fresh service with `hatch init depot --scenario inventory --profile backend --up`. Run the same exercise inside `depot` and stop its containers with `hatch down`. Check the generated `CASE.md` for the data model, limits and failure cases.
+
 ## Wire a service
 
 Choose the business entity that needs ordering. Two reservations for the same warehouse share a scope, while another warehouse can progress independently. Resolve permissions before using a scope from the URL.

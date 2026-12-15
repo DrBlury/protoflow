@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Protoflow · Flight study</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 16px system-ui;
+      color: #fff1d3;
+      background: #00121b;
+    }
+    body {
+      margin: 0;
+      min-height: 100svh;
+      display: grid;
+      place-items: center;
+    }
+    main {
+      width: min(94vw, 1500px);
+      padding-block: 3rem;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+      border-radius: 12px;
+    }
+    label,
+    button {
+      font: inherit;
+    }
+    button {
+      border: 1px solid #2a8097;
+      color: #fff4d8;
+      background: #042e3e;
+      padding: 0.55em 0.9em;
+      border-radius: 8px;
+      cursor: pointer;
+      min-width: 5rem;
+    }
+    input {
+      min-width: 0;
+      accent-color: #ff8223;
+      flex: 1;
+    }
+    footer {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      margin-top: 1rem;
+    }
+  </style>
+  <main>
+    <canvas
+      width="1500"
+      height="600"
+      role="img"
+      aria-label="Protoflow. A folded orange and blue kingfisher follows a trail of messages."
+    ></canvas>
+    <footer>
+      <button>Play</button><label for="phase">Flight</label
+      ><input id="phase" type="range" min="0" max="5999" value="0" />
+    </footer>
+  </main>
+  <script type="module">
+    import { renderer } from "./renderer.mjs";
+    const canvas = document.querySelector("canvas");
+    const draw = renderer(canvas, location.search === "?render" ? 2 : 1);
+    draw(0);
+    if (location.search === "?render") {
+      window.sample = (t) => {
+        draw(t);
+        return canvas.toDataURL().split(",")[1];
+      };
+    } else {
+      const button = document.querySelector("button"),
+        phase = document.querySelector("input");
+      const motion = matchMedia("(prefers-reduced-motion: reduce)");
+      let running = false,
+        start = 0,
+        last = 0;
+      function tick(now) {
+        if (!running) return;
+        if (now - last > 32 && document.visibilityState === "visible") {
+          phase.value = (now - start) % 6000;
+          draw(Number(phase.value) / 6000);
+          last = now;
+        }
+        requestAnimationFrame(tick);
+      }
+      function play(enabled) {
+        if (enabled === running) return;
+        running = enabled;
+        button.textContent = enabled ? "Pause" : "Play";
+        if (enabled) {
+          start = performance.now() - Number(phase.value);
+          requestAnimationFrame(tick);
+        }
+      }
+      button.onclick = () => play(!running);
+      phase.oninput = () => {
+        play(false);
+        draw(Number(phase.value) / 6000);
+      };
+      motion.onchange = () => play(!motion.matches);
+      play(!motion.matches);
+    }
+  </script>
+</html>
