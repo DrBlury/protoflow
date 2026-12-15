@@ -173,7 +173,7 @@ var (
 
 	// Modular transport registry (new package structure)
 	// Use RegisterTransport and BuildTransport to work with the modular transport packages.
-	// Import individual transports via: _ "github.com/drblury/protoflow/transport/kafka"
+	// Importing the root package registers all built-in transports.
 	DefaultTransportRegistry = newtransport.DefaultRegistry
 	RegisterTransport        = newtransport.Register
 	BuildTransport           = newtransport.Build

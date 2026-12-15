@@ -48,9 +48,12 @@ func TestBuild(t *testing.T) {
 		mockSub := &mockSubscriber{}
 
 		PublisherFactory = func(config nats.PublisherConfig, logger watermill.LoggerAdapter) (message.Publisher, error) {
+			assert.True(t, config.JetStream.Disabled)
 			return mockPub, nil
 		}
 		SubscriberFactory = func(config nats.SubscriberConfig, logger watermill.LoggerAdapter) (message.Subscriber, error) {
+			assert.True(t, config.JetStream.Disabled)
+			assert.Equal(t, "workers", config.QueueGroupPrefix)
 			return mockSub, nil
 		}
 
@@ -104,6 +107,7 @@ type mockConfig struct {
 	natsURL string
 }
 
+func (m *mockConfig) GetNATSConsumerGroup() string  { return "workers" }
 func (m *mockConfig) GetPubSubSystem() string       { return "nats" }
 func (m *mockConfig) GetKafkaBrokers() []string     { return nil }
 func (m *mockConfig) GetKafkaConsumerGroup() string { return "" }

@@ -10,17 +10,9 @@ import (
 	"github.com/drblury/protoflow/internal/runtime/config"
 	newtransport "github.com/drblury/protoflow/transport"
 
-	// Import all transport packages to register them.
-	_ "github.com/drblury/protoflow/transport/aws"
-	_ "github.com/drblury/protoflow/transport/channel"
-	_ "github.com/drblury/protoflow/transport/http"
-	_ "github.com/drblury/protoflow/transport/io"
-	_ "github.com/drblury/protoflow/transport/jetstream"
-	_ "github.com/drblury/protoflow/transport/kafka"
-	_ "github.com/drblury/protoflow/transport/nats"
-	_ "github.com/drblury/protoflow/transport/postgres"
-	_ "github.com/drblury/protoflow/transport/rabbitmq"
-	_ "github.com/drblury/protoflow/transport/sqlite"
+	// The individual transport packages expose Register. Only the aggregate
+	// package runs those registrations on import.
+	_ "github.com/drblury/protoflow/transport/transports"
 )
 
 // Transport combines a publisher and subscriber pair produced by a factory.

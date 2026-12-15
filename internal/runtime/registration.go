@@ -55,9 +55,15 @@ func (s *Service) registerHandler(cfg handlerRegistration) error {
 	}
 	if cfg.Subscriber == nil {
 		cfg.Subscriber = s.subscriber
+		if s.subscriber != nil && (s.closeSubscriber != nil || s.closePublisher != nil) {
+			cfg.Subscriber = ownedSubscriber{s.subscriber, s.closeSubscriber}
+		}
 	}
 	if cfg.Publisher == nil {
 		cfg.Publisher = s.publisher
+		if s.closePublisher != nil {
+			cfg.Publisher = ownedPublisher{s.publisher}
+		}
 	}
 	if cfg.consumeMessageType != nil {
 		s.registerProtoType(cfg.consumeMessageType)
@@ -78,8 +84,13 @@ func (s *Service) registerHandler(cfg handlerRegistration) error {
 	}
 
 	s.handlersMu.Lock()
+	defer s.handlersMu.Unlock()
+	for _, registered := range s.handlers {
+		if registered.Name == cfg.Name {
+			return fmt.Errorf("protoflow: handler %q already registered", cfg.Name)
+		}
+	}
 	s.handlers = append(s.handlers, info)
-	s.handlersMu.Unlock()
 
 	cfg.Handler = wrapHandlerWithStats(cfg.Handler, stats, s.getErrorClassifier())
 
@@ -115,14 +126,16 @@ func (s *Service) registerProtoType(msg proto.Message) {
 }
 
 func wrapHandlerWithStats(handler message.HandlerFunc, stats *HandlerStats, classifier ErrorClassifier) message.HandlerFunc {
-	return func(msg *message.Message) ([]*message.Message, error) {
+	return func(msg *message.Message) (out []*message.Message, err error) {
 		invocation := stats.onMessageStart(msg)
 		start := time.Now()
-		msgs, err := handler(msg)
-		duration := time.Since(start)
-
-		stats.onMessageFinish(invocation, duration, err, classifier)
-
-		return msgs, err
+		defer func() {
+			if value := recover(); value != nil {
+				stats.onMessageFinish(invocation, time.Since(start), fmt.Errorf("handler panicked"), classifier)
+				panic(value)
+			}
+			stats.onMessageFinish(invocation, time.Since(start), err, classifier)
+		}()
+		return handler(msg)
 	}
 }

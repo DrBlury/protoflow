@@ -37,13 +37,25 @@ jobs:
         working-directory: .
         run: go build ./...
 
-      - name: Run unit tests with coverage
-        working-directory: .
+      - name: Deliver an order with the standalone example
+        run: go run ./examples/simple
+
+      - name: Test with race detection, NATS, JetStream and PostgreSQL
         run: |
           set -euo pipefail
-          packages=$(go list ./... | grep -v '/examples/')
-          echo "Running go test on packages:" && echo "$packages"
-          go test $packages -coverprofile=coverage.out -covermode=atomic
+          export POSTGRES_PASSWORD
+          POSTGRES_PASSWORD=$(openssl rand -hex 32)
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          docker run -d --rm --name pf-pg -p 127.0.0.1::5432 -e POSTGRES_PASSWORD postgres:16-alpine
+          trap 'docker rm -f pf-pg pf-nats >/dev/null 2>&1 || true' EXIT
+          docker run -d --rm --name pf-nats -p 127.0.0.1::4222 nats:2.11-alpine -js -m 8222
+          timeout 90 bash -c 'until docker exec pf-pg pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done'
+          timeout 30 bash -c 'until docker exec pf-nats wget -qO- http://127.0.0.1:8222/healthz; do sleep 1; done'
+          export PROTOFLOW_TEST_POSTGRES_URL PROTOFLOW_TEST_NATS_URL
+          PROTOFLOW_TEST_POSTGRES_URL="postgres://postgres:$POSTGRES_PASSWORD@$(docker port pf-pg 5432/tcp)/postgres?sslmode=disable"
+          PROTOFLOW_TEST_NATS_URL="nats://$(docker port pf-nats 4222/tcp)"
+          mapfile -t packages < <(go list ./... | grep -v '/examples/')
+          go test -count=1 -race -timeout=4m -coverprofile=coverage.out -covermode=atomic "${packages[@]}"
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5

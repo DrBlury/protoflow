@@ -3,9 +3,13 @@ package jetstream
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,7 +31,8 @@ const (
 	DefaultAckWait = 30 * time.Second
 
 	// MetadataDelay is the metadata key for delay.
-	MetadataDelay = "pf_delay_ms"
+	MetadataDelay   = "pf_delay_ms"
+	messageIDHeader = "Protoflow-Message-Id"
 )
 
 // Register registers the JetStream transport with the default registry.
@@ -43,6 +48,15 @@ func Build(ctx context.Context, cfg transport.Config, logger watermill.LoggerAda
 		URL: cfg.GetNATSURL(),
 	}
 
+	if c, ok := cfg.(interface {
+		GetNATSStreamName() string
+		GetNATSConsumerGroup() string
+		GetNATSMaxDeliver() int
+		GetNATSAckWait() time.Duration
+	}); ok {
+		config.StreamName, config.ConsumerGroup = c.GetNATSStreamName(), c.GetNATSConsumerGroup()
+		config.MaxDeliver, config.AckWait = c.GetNATSMaxDeliver(), c.GetNATSAckWait()
+	}
 	t, err := New(config, logger)
 	if err != nil {
 		return transport.Transport{}, err
@@ -67,6 +81,8 @@ type Config struct {
 	// StreamName is the name of the JetStream stream to use.
 	// If empty, defaults to "PROTOFLOW".
 	StreamName string
+	// ConsumerGroup identifies replicas sharing a durable for each topic.
+	ConsumerGroup string
 
 	// MaxDeliver is the maximum number of delivery attempts.
 	MaxDeliver int
@@ -162,17 +178,20 @@ func (t *Transport) ensureStream() error {
 	}
 
 	_, err := t.js.AddStream(streamCfg)
-	if err != nil {
-		_, err = t.js.UpdateStream(streamCfg)
-		if err != nil {
-			if t.logger != nil {
-				t.logger.Info("JetStream stream exists", watermill.LogFields{
-					"stream": t.config.StreamName,
-				})
-			}
+	if errors.Is(err, nats.ErrStreamNameAlreadyInUse) {
+		// Respect operator-managed retention, limits, replicas and storage.
+		info, lookupErr := t.js.StreamInfo(streamCfg.Name)
+		if lookupErr != nil {
+			return fmt.Errorf("cannot inspect stream %s: %w", streamCfg.Name, lookupErr)
 		}
+		if slices.Contains(info.Config.Subjects, streamCfg.Subjects[0]) || slices.Contains(info.Config.Subjects, ">") {
+			return nil
+		}
+		return fmt.Errorf("existing stream %s must include subject %s", streamCfg.Name, streamCfg.Subjects[0])
 	}
-
+	if err != nil {
+		return fmt.Errorf("cannot configure stream %s: %w", streamCfg.Name, err)
+	}
 	return nil
 }
 
@@ -193,6 +212,9 @@ func (t *Transport) Publish(topic string, messages ...*message.Message) error {
 			headers.Set(k, v)
 		}
 
+		if msg.UUID != "" {
+			headers.Set(messageIDHeader, msg.UUID)
+		}
 		if delayStr := msg.Metadata.Get(MetadataDelay); delayStr != "" {
 			delayMs, err := strconv.ParseInt(delayStr, 10, 64)
 			if err == nil && delayMs > 0 {
@@ -240,18 +262,20 @@ func (t *Transport) Subscribe(ctx context.Context, topic string) (<-chan *messag
 
 	_, err := t.js.AddConsumer(t.config.StreamName, consumerCfg)
 	if err != nil {
-		_, err = t.js.UpdateConsumer(t.config.StreamName, consumerCfg)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create consumer: %w", err)
-		}
+		return nil, fmt.Errorf("cannot bind consumer %s (use a new group for different settings): %w", consumerName, err)
 	}
 
-	sub, err := t.js.PullSubscribe(subject, consumerName)
+	sub, err := t.js.PullSubscribe(subject, consumerName, nats.Bind(t.config.StreamName, consumerName))
 	if err != nil {
 		return nil, fmt.Errorf("failed to subscribe: %w", err)
 	}
 
 	t.subMu.Lock()
+	if t.shouldStop(ctx) {
+		t.subMu.Unlock()
+		_ = sub.Unsubscribe()
+		return nil, fmt.Errorf("subscription closed during setup")
+	}
 	t.subscriptions[topic] = sub
 	t.subMu.Unlock()
 
@@ -268,9 +292,25 @@ func (t *Transport) fetchMessages(ctx context.Context, sub *nats.Subscription, o
 			return
 		}
 
-		msgs, err := sub.Fetch(10, nats.MaxWait(time.Second))
+		// One outstanding delivery per loop prevents slow handlers from
+		// consuming the ack deadline of queued messages in a batch.
+		wait, cancel := context.WithTimeout(ctx, time.Second)
+		msgs, err := sub.Fetch(1, nats.Context(wait))
+		cancel()
 		if err != nil {
-			t.handleFetchError(err, topic)
+			if t.shouldStop(ctx) || errors.Is(err, nats.ErrBadSubscription) || errors.Is(err, nats.ErrConnectionClosed) {
+				return
+			}
+			if !errors.Is(err, nats.ErrTimeout) && !errors.Is(err, context.DeadlineExceeded) {
+				t.handleFetchError(err, topic)
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.closedChan:
+					return
+				case <-time.After(250 * time.Millisecond):
+				}
+			}
 			continue
 		}
 
@@ -299,9 +339,6 @@ func (t *Transport) shouldStop(ctx context.Context) bool {
 
 // handleFetchError logs fetch errors (except timeout which is normal).
 func (t *Transport) handleFetchError(err error, topic string) {
-	if err == nats.ErrTimeout {
-		return
-	}
 	if t.logger != nil {
 		t.logger.Error("Failed to fetch messages", err, watermill.LogFields{
 			"topic": topic,
@@ -331,11 +368,14 @@ func (t *Transport) handleDelayedMessage(natsMsg *nats.Msg) bool {
 // Returns false if context was cancelled (caller should return).
 func (t *Transport) processMessage(ctx context.Context, natsMsg *nats.Msg, output chan<- *message.Message) bool {
 	wmMsg := t.natsToWatermill(natsMsg)
+	wmMsg.SetContext(ctx)
 
 	select {
 	case output <- wmMsg:
 		return t.waitForAck(ctx, natsMsg, wmMsg)
 	case <-ctx.Done():
+		return false
+	case <-t.closedChan:
 		return false
 	}
 }
@@ -356,13 +396,15 @@ func (t *Transport) waitForAck(ctx context.Context, natsMsg *nats.Msg, wmMsg *me
 		return true
 	case <-ctx.Done():
 		return false
+	case <-t.closedChan:
+		return false
 	}
 }
 
 func (t *Transport) natsToWatermill(natsMsg *nats.Msg) *message.Message {
-	var msgID string
+	msgID := natsMsg.Header.Get(messageIDHeader)
 	var payload map[string]any
-	if err := json.Unmarshal(natsMsg.Data, &payload); err == nil {
+	if msgID == "" && json.Unmarshal(natsMsg.Data, &payload) == nil {
 		if id, ok := payload["id"].(string); ok {
 			msgID = id
 		}
@@ -377,7 +419,7 @@ func (t *Transport) natsToWatermill(natsMsg *nats.Msg) *message.Message {
 	wmMsg := message.NewMessage(msgID, natsMsg.Data)
 
 	for k, v := range natsMsg.Header {
-		if len(v) > 0 {
+		if len(v) > 0 && !strings.EqualFold(k, messageIDHeader) {
 			wmMsg.Metadata.Set(k, v[0])
 		}
 	}
@@ -390,6 +432,14 @@ func (t *Transport) topicToSubject(topic string) string {
 }
 
 func (t *Transport) topicToConsumer(topic string) string {
+	if t.config.ConsumerGroup != "" {
+		return fmt.Sprintf("group_%x", sha256.Sum256([]byte(t.config.ConsumerGroup+"\x00"+topic)))
+	}
+	// A durable cannot contain dots or wildcard tokens. Keep existing
+	// simple names stable and separate the two namespaces to avoid collisions.
+	if strings.ContainsAny(topic, ". *>\\/\t\r\n") || len(topic) > 200 {
+		return fmt.Sprintf("pf_%x", sha256.Sum256([]byte(topic)))
+	}
 	return "consumer_" + topic
 }
 

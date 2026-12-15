@@ -26,6 +26,7 @@ var Factory = func(cfg gochannel.Config, logger watermill.LoggerAdapter) (messag
 // or explicitly before using the transport.
 func Register() {
 	transport.RegisterWithCapabilities(TransportName, Build, transport.ChannelCapabilities)
+	transport.RegisterWithCapabilities("gochannel", Build, transport.ChannelCapabilities)
 }
 
 // Build creates a new Go channel transport.

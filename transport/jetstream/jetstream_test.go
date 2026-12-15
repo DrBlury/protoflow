@@ -1,7 +1,14 @@
 package jetstream
 
 import (
+	"context"
+	"time"
+
 	"testing"
+
+	"github.com/ThreeDotsLabs/watermill/message"
+	"github.com/nats-io/nats.go"
+	"github.com/stretchr/testify/require"
 
 	"github.com/stretchr/testify/assert"
 
@@ -76,4 +83,44 @@ func TestConfig_withDefaults(t *testing.T) {
 func TestConstants(t *testing.T) {
 	assert.Equal(t, "pf_delay_ms", MetadataDelay)
 	assert.Equal(t, 3, DefaultMaxDeliver)
+}
+
+func TestDurablesAndMessageIdentity(t *testing.T) {
+	tr := &Transport{}
+	require.Equal(t, "consumer_orders", tr.topicToConsumer("orders"))
+	dotted := tr.topicToConsumer("orders.created")
+	require.NotContains(t, dotted, ".")
+	require.NotEqual(t, tr.topicToConsumer("orders_created"), dotted)
+	require.NotEqual(t, tr.topicToConsumer(dotted), dotted)
+	tr.config.ConsumerGroup = "worker-a"
+	a := tr.topicToConsumer("orders.created")
+	tr.config.ConsumerGroup = "worker-b"
+	require.NotEqual(t, tr.topicToConsumer("orders.created"), a)
+	nm := nats.NewMsg("PROTOFLOW.orders.created")
+	nm.Data = []byte(`{"id":"business-id"}`)
+	require.Equal(t, "business-id", tr.natsToWatermill(nm).UUID)
+	nm.Header.Set(messageIDHeader, "message-id")
+	nm.Header.Set("tenant", "blue")
+	wm := tr.natsToWatermill(nm)
+	require.Equal(t, "message-id", wm.UUID)
+	require.Equal(t, "blue", wm.Metadata.Get("tenant"))
+	require.NotContains(t, wm.Metadata, messageIDHeader)
+}
+
+func TestStopInterruptsBlockedDeliveryAndAck(t *testing.T) {
+	tr := &Transport{closedChan: make(chan struct{})}
+	defer func() { require.True(t, tr.shouldStop(t.Context())) }()
+	closed := make(chan bool, 2)
+	nm := nats.NewMsg("PROTOFLOW.orders.created")
+	go func() { closed <- tr.processMessage(context.Background(), nm, make(chan *message.Message)) }()
+	go func() { closed <- tr.waitForAck(context.Background(), nm, message.NewMessage("test", nil)) }()
+	close(tr.closedChan)
+	for range 2 {
+		select {
+		case handled := <-closed:
+			require.False(t, handled)
+		case <-time.After(time.Second):
+			t.Fatal("did not stop delivery")
+		}
+	}
 }

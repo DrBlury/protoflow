@@ -304,10 +304,7 @@ func TestServiceStartReturnsWhenContextCancelled(t *testing.T) {
 		<-runCtx.Done()
 		return runCtx.Err()
 	}
-	svc := &Service{
-		router: nil,
-		Conf:   &configpkg.Config{},
-	}
+	svc := newTestService(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {

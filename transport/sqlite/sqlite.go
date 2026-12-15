@@ -220,7 +220,9 @@ func (t *Transport) Subscribe(ctx context.Context, topic string) (<-chan *messag
 		t.closedMu.RUnlock()
 		return nil, fmt.Errorf("transport is closed")
 	}
-	t.closedMu.RUnlock()
+	// Keep Close from clearing subscriptions or waiting on an empty
+	// WaitGroup before the poller has been added.
+	defer t.closedMu.RUnlock()
 
 	msgChan := make(chan *message.Message)
 
@@ -342,6 +344,7 @@ func (t *Transport) processAvailableMessages(ctx context.Context, topic string, 
 	}
 
 	msg := message.NewMessage(fm.uuid, fm.payload)
+	msg.SetContext(ctx)
 	msg.Metadata = metadata
 
 	select {

@@ -3,7 +3,9 @@ package kafka
 
 import (
 	"context"
+	"errors"
 
+	"github.com/IBM/sarama"
 	"github.com/ThreeDotsLabs/watermill"
 	"github.com/ThreeDotsLabs/watermill-kafka/v3/pkg/kafka"
 	"github.com/ThreeDotsLabs/watermill/message"
@@ -35,11 +37,24 @@ func Register() {
 func Build(ctx context.Context, cfg transport.Config, logger watermill.LoggerAdapter) (transport.Transport, error) {
 	brokers := cfg.GetKafkaBrokers()
 	consumerGroup := cfg.GetKafkaConsumerGroup()
+	read, write := kafka.DefaultSaramaSubscriberConfig(), kafka.DefaultSaramaSyncPublisherConfig()
+	if id, ok := cfg.(interface{ GetKafkaClientID() string }); ok && id.GetKafkaClientID() != "" {
+		read.ClientID, write.ClientID = id.GetKafkaClientID(), id.GetKafkaClientID()
+	}
+	if offset, ok := cfg.(interface{ GetKafkaInitialOffset() string }); ok {
+		switch offset.GetKafkaInitialOffset() {
+		case "oldest":
+			read.Consumer.Offsets.Initial = sarama.OffsetOldest
+		case "newest":
+			read.Consumer.Offsets.Initial = sarama.OffsetNewest
+		}
+	}
 
 	publisher, err := PublisherFactory(
 		kafka.PublisherConfig{
-			Brokers:   brokers,
-			Marshaler: kafka.DefaultMarshaler{},
+			OverwriteSaramaConfig: write,
+			Brokers:               brokers,
+			Marshaler:             kafka.DefaultMarshaler{},
 		},
 		logger,
 	)
@@ -49,14 +64,15 @@ func Build(ctx context.Context, cfg transport.Config, logger watermill.LoggerAda
 
 	subscriber, err := SubscriberFactory(
 		kafka.SubscriberConfig{
-			Brokers:       brokers,
-			Unmarshaler:   kafka.DefaultMarshaler{},
-			ConsumerGroup: consumerGroup,
+			OverwriteSaramaConfig: read,
+			Brokers:               brokers,
+			Unmarshaler:           kafka.DefaultMarshaler{},
+			ConsumerGroup:         consumerGroup,
 		},
 		logger,
 	)
 	if err != nil {
-		return transport.Transport{}, err
+		return transport.Transport{}, errors.Join(err, publisher.Close())
 	}
 
 	return transport.Transport{

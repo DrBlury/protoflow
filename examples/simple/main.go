@@ -1,8 +1,10 @@
+// Run with "go run ./examples/simple". No external broker is required.
 package main
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"time"
@@ -11,82 +13,60 @@ import (
 	"github.com/drblury/protoflow"
 )
 
-var ErrTemporary = errors.New("temporary error")
-
-// Simple example showing how to register an untyped handler.
 func main() {
-	ctx := context.Background()
-
-	baseLogger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	logger := protoflow.NewSlogServiceLogger(baseLogger)
-
-	cfg := &protoflow.Config{
-		PubSubSystem:       "kafka",
-		KafkaBrokers:       []string{"localhost:9092"},
-		KafkaConsumerGroup: "simple-example",
-		PoisonQueue:        "simple.poison",
-	}
-
-	// Define a custom retry middleware that only retries on ErrTemporary
-	retryMiddleware := protoflow.RetryMiddleware(protoflow.RetryMiddlewareConfig{
-		MaxRetries:      3,
-		InitialInterval: time.Second,
-		RetryIf: func(err error) bool {
-			return errors.Is(err, ErrTemporary)
-		},
-	})
-
-	// Reconstruct the default middleware chain, replacing the default retry middleware
-	middlewares := []protoflow.MiddlewareRegistration{
-		protoflow.CorrelationIDMiddleware(),
-		protoflow.LogMessagesMiddleware(nil),
-		protoflow.ProtoValidateMiddleware(),
-		protoflow.OutboxMiddleware(),
-		protoflow.TracerMiddleware(),
-		protoflow.MetricsMiddleware(),
-		retryMiddleware, // Use our custom retry middleware
-		protoflow.PoisonQueueMiddleware(nil),
-		protoflow.RecovererMiddleware(),
-	}
-
-	svc := protoflow.NewService(cfg, logger, ctx, protoflow.ServiceDependencies{
-		DisableDefaultMiddlewares: true,
-		Middlewares:               middlewares,
-	})
-
-	err := protoflow.RegisterMessageHandler(svc, protoflow.MessageHandlerRegistration{
-		Name:         "raw-logger",
-		ConsumeQueue: "simple.incoming",
-		PublishQueue: "simple.outgoing",
-		Handler:      createHandler(logger),
-	})
-	if err != nil {
-		panic(err)
-	}
-
-	if err := svc.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		logger.Error("router stopped", err, protoflow.LogFields{"handler": "raw-logger"})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := run(ctx); err != nil {
+		slog.Error("example failed", "error", err)
+		os.Exit(1)
 	}
 }
 
-func createHandler(logger protoflow.ServiceLogger) func(msg *message.Message) ([]*message.Message, error) {
-	return func(msg *message.Message) ([]*message.Message, error) {
-		// Simulate a temporary failure for demonstration
-		if msg.Metadata.Get("simulate_error") == "true" {
-			logger.Info("simulating temporary error", nil)
-			return nil, ErrTemporary
-		}
-
-		logger.Info("received raw event", protoflow.LogFields{
-			"payload":  string(msg.Payload),
-			"metadata": msg.Metadata,
-		})
-
-		ack := message.NewMessage(protoflow.CreateULID(), []byte("acknowledged"))
-		ack.Metadata = message.Metadata{
-			"event_source":         "simple_example",
-			"event_message_schema": "example.AckV1",
-		}
-		return []*message.Message{ack}, nil
+func run(ctx context.Context) error {
+	logger := protoflow.NewSlogServiceLogger(slog.Default())
+	svc, err := protoflow.TryNewService(&protoflow.Config{PubSubSystem: "channel"}, logger, ctx, protoflow.ServiceDependencies{})
+	if err != nil {
+		return err
 	}
+	defer svc.Stop()
+
+	received := make(chan string, 1)
+	err = protoflow.RegisterMessageHandler(svc, protoflow.MessageHandlerRegistration{
+		Name: "receipt", ConsumeQueue: "orders.created",
+		Handler: func(msg *message.Message) ([]*message.Message, error) {
+			received <- string(msg.Payload)
+			return nil, nil
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	// Subscribe before publishing the first event. A startup failure can occur
+	// before Running closes, so also wait for Start to return.
+	done := make(chan error, 1)
+	go func() { done <- svc.Start(ctx) }()
+	select {
+	case <-svc.Running():
+	case err := <-done:
+		return errors.Join(errors.New("stopped before subscribing"), err)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	msg := message.NewMessage(protoflow.NewEventID(), []byte("order-1042"))
+	if err := svc.Publish(ctx, "orders.created", msg); err != nil {
+		svc.Stop()
+		return errors.Join(err, <-done)
+	}
+	select {
+	case order := <-received:
+		fmt.Println("Receipt created for", order)
+	case <-ctx.Done():
+		return errors.Join(ctx.Err(), <-done)
+	case err := <-done:
+		return errors.Join(errors.New("stopped before delivery"), err)
+	}
+	svc.Stop()
+	return <-done
 }

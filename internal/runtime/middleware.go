@@ -1,8 +1,10 @@
 package runtime
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ThreeDotsLabs/watermill/components/metrics"
@@ -14,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/protobuf/encoding/protojson"
 
+	cepkg "github.com/drblury/protoflow/internal/runtime/cloudevents"
 	handlerpkg "github.com/drblury/protoflow/internal/runtime/handlers"
 	idspkg "github.com/drblury/protoflow/internal/runtime/ids"
 	loggingpkg "github.com/drblury/protoflow/internal/runtime/logging"
@@ -52,15 +55,30 @@ func (cfg RetryMiddlewareConfig) withDefaults() RetryMiddlewareConfig {
 
 // DefaultMiddlewares returns the standard middleware chain used by the Service constructor.
 func DefaultMiddlewares() []MiddlewareRegistration {
+	poison := PoisonQueueMiddleware(nil)
 	return []MiddlewareRegistration{
 		CorrelationIDMiddleware(),
 		LogMessagesMiddleware(nil),
-		ProtoValidateMiddleware(),
-		OutboxMiddleware(),
 		TracerMiddleware(),
 		MetricsMiddleware(),
-		RetryMiddleware(RetryMiddlewareConfig{}),
-		PoisonQueueMiddleware(nil),
+		// The poison queue is optional and wraps validation as well as handling.
+		{Name: poison.Name, Builder: func(s *Service) (message.HandlerMiddleware, error) {
+			if s.Conf.PoisonQueue == "" {
+				return nil, nil
+			}
+			return poison.Builder(s)
+		}},
+		ProtoValidateMiddleware(),
+		{Name: "retry", Builder: func(s *Service) (message.HandlerMiddleware, error) {
+			return s.retryMiddlewareWithConfig(RetryMiddlewareConfig{
+				MaxRetries: s.Conf.RetryMaxRetries, InitialInterval: s.Conf.RetryInitialInterval,
+				MaxInterval: s.Conf.RetryMaxInterval,
+				RetryIf: func(err error) bool {
+					return !unprocessable(err) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+				},
+			}), nil
+		}},
+		OutboxMiddleware(),
 		RecovererMiddleware(),
 	}
 }
@@ -77,10 +95,13 @@ func MetricsMiddleware() MiddlewareRegistration {
 			metricsBuilder := metrics.NewPrometheusMetricsBuilder(
 				prometheus.DefaultRegisterer,
 				"protoflow",
-				s.Conf.PubSubSystem,
+				strings.ReplaceAll(s.Conf.GetPubSubSystem(), "-", "_"),
 			)
 
-			metricsBuilder.AddPrometheusRouterMetrics(s.router)
+			// RegisterMiddleware installs the returned handler middleware. Using
+			// AddPrometheusRouterMetrics here would observe each invocation twice.
+			s.router.AddPublisherDecorators(metricsBuilder.DecoratePublisher)
+			s.router.AddSubscriberDecorators(metricsBuilder.DecorateSubscriber)
 
 			if s.Conf.MetricsPort > 0 {
 				s.RegisterHTTPHandler(s.Conf.MetricsPort, "/metrics", promhttp.Handler())
@@ -101,7 +122,7 @@ func CorrelationIDMiddleware() MiddlewareRegistration {
 	}
 }
 
-// LogMessagesMiddleware logs the full payload and metadata of handled messages.
+// LogMessagesMiddleware logs the message ID and sizes without copying message content into logs.
 func LogMessagesMiddleware(logger loggingpkg.ServiceLogger) MiddlewareRegistration {
 	return MiddlewareRegistration{
 		Name: "log_messages",
@@ -159,6 +180,11 @@ func RetryMiddleware(cfg RetryMiddlewareConfig) MiddlewareRegistration {
 	}
 }
 
+func unprocessable(err error) bool {
+	var invalid *UnprocessableEventError
+	return errors.As(err, &invalid) || errors.Is(err, cepkg.ErrUnprocessable)
+}
+
 // PoisonQueueMiddleware publishes messages that match the supplied filter to the configured poison queue.
 func PoisonQueueMiddleware(filter func(error) bool) MiddlewareRegistration {
 	return MiddlewareRegistration{
@@ -166,10 +192,7 @@ func PoisonQueueMiddleware(filter func(error) bool) MiddlewareRegistration {
 		Builder: func(s *Service) (message.HandlerMiddleware, error) {
 			f := filter
 			if f == nil {
-				f = func(err error) bool {
-					_, ok := err.(*UnprocessableEventError)
-					return ok
-				}
+				f = unprocessable
 			}
 			return s.poisonMiddlewareWithFilter(f)
 		},
@@ -259,7 +282,7 @@ func (s *Service) protoValidateMiddleware() message.HandlerMiddleware {
 				err := fmt.Errorf("unknown event type: %s", eventType)
 				logError("unknown event type", err, loggingpkg.LogFields{"event_message_schema": eventType})
 				return nil, &UnprocessableEventError{
-					eventMessage: string(msg.Payload),
+					eventMessage: msg.UUID,
 					err:          err,
 				}
 			}
@@ -268,14 +291,14 @@ func (s *Service) protoValidateMiddleware() message.HandlerMiddleware {
 			if err := protojson.Unmarshal(msg.Payload, protoMsg); err != nil {
 				logError("failed to unmarshal protobuf message", err, loggingpkg.LogFields{"event_message_schema": eventType})
 				return nil, &UnprocessableEventError{
-					eventMessage: string(msg.Payload),
+					eventMessage: msg.UUID,
 					err:          err,
 				}
 			}
 			if err := s.validator.Validate(protoMsg); err != nil {
 				logError("failed to validate protobuf message", err, loggingpkg.LogFields{"event_message_schema": eventType})
 				return nil, &UnprocessableEventError{
-					eventMessage: string(msg.Payload),
+					eventMessage: msg.UUID,
 					err:          err,
 				}
 			}
@@ -305,14 +328,14 @@ func (s *Service) poisonMiddlewareWithFilter(filter func(err error) bool) (messa
 	return mw, nil
 }
 
-// logMessagesMiddleware logs all processed messages with their metadata.
+// Payloads and header values may contain credentials.
 func (s *Service) logMessagesMiddleware(logger loggingpkg.ServiceLogger) message.HandlerMiddleware {
 	return func(h message.HandlerFunc) message.HandlerFunc {
 		return func(msg *message.Message) ([]*message.Message, error) {
 			logger.Debug("Processing message", loggingpkg.LogFields{
-				"message_uuid": msg.UUID,
-				"payload":      string(msg.Payload),
-				"metadata":     msg.Metadata,
+				"message_uuid":   msg.UUID,
+				"payload_bytes":  len(msg.Payload),
+				"metadata_count": len(msg.Metadata),
 			})
 			return h(msg)
 		}
@@ -357,18 +380,29 @@ func (s *Service) retryMiddleware() message.HandlerMiddleware {
 }
 
 func (s *Service) retryMiddlewareWithConfig(cfg RetryMiddlewareConfig) message.HandlerMiddleware {
-	normalized := cfg.withDefaults()
-	return middleware.Retry{
-		MaxRetries:      normalized.MaxRetries,
-		InitialInterval: normalized.InitialInterval,
-		MaxInterval:     normalized.MaxInterval,
-		ShouldRetry: func(params middleware.RetryParams) bool {
-			if normalized.RetryIf != nil {
-				return normalized.RetryIf(params.Err)
+	cfg = cfg.withDefaults()
+	return func(next message.HandlerFunc) message.HandlerFunc {
+		return func(msg *message.Message) ([]*message.Message, error) {
+			ctx := msg.Context()
+			delay := min(cfg.InitialInterval, cfg.MaxInterval)
+			for attempt := 0; ; attempt++ {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				out, err := next(msg)
+				if err == nil || attempt >= cfg.MaxRetries || cfg.RetryIf != nil && !cfg.RetryIf(err) {
+					return out, err
+				}
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(delay):
+				}
+				// Add only the available headroom to avoid duration overflow.
+				delay += min(delay, cfg.MaxInterval-delay)
 			}
-			return true
-		},
-	}.Middleware
+		}
+	}
 }
 
 // tracerMiddleware wraps message handling with an OpenTelemetry span.
@@ -385,7 +419,7 @@ func (s *Service) tracerMiddleware() message.HandlerMiddleware {
 
 			span.SetAttributes(
 				attribute.String("message.uuid", msg.UUID),
-				attribute.String("message.metadata", fmt.Sprintf("%v", msg.Metadata)),
+				attribute.Int("message.metadata_count", len(msg.Metadata)),
 			)
 			return h(msg)
 		}

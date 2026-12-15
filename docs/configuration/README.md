@@ -4,7 +4,7 @@ Protoflow centralizes broker wiring, middleware, and dependencies via `protoflow
 
 ## Transport Selection
 
-Set `Config.PubSubSystem` to select a transport:
+All ten built-in transports are registered on import of `github.com/drblury/protoflow`. Set `Config.PubSubSystem` to choose one. An empty value selects `channel`. The aliases `gochannel` and `postgresql` also work.
 
 ### Go Channel (`"channel"`)
 
@@ -23,7 +23,8 @@ cfg := &protoflow.Config{
 |:------|:--------|
 | `KafkaBrokers` | List of brokers (e.g., `[]string{"localhost:9092"}`) |
 | `KafkaConsumerGroup` | Consumer group name |
-| `KafkaClientID` | Optional producer identifier |
+| `KafkaClientID` | Shared producer and consumer identifier |
+| `KafkaInitialOffset` | `oldest` or `newest` for a group without committed offsets. Empty uses the driver default. |
 
 ```go
 cfg := &protoflow.Config{
@@ -48,7 +49,7 @@ cfg := &protoflow.Config{
 }
 ```
 
-**Note:** Credentials in URLs are automatically redacted in logs.
+Startup logs omit connection settings. `Config.String` and structured `slog` output redact URL credentials and query strings. Review application error logs separately.
 
 ### AWS SNS/SQS (`"aws"`)
 
@@ -84,17 +85,37 @@ cfg := &protoflow.Config{
 }
 ```
 
+Core NATS works without JetStream. Set `NATSConsumerGroup` to distribute deliveries across replicas. Leave it empty for broadcast. Startup waits for broker confirmation of each subscription.
+
+### NATS JetStream (`"nats-jetstream"`)
+
+```go
+cfg := &protoflow.Config{
+    PubSubSystem:      "nats-jetstream",
+    NATSURL:           os.Getenv("NATS_URL"),
+    NATSStreamName:    "ORDERS",
+    NATSConsumerGroup: "receipts",
+    NATSMaxDeliver:    5,
+    NATSAckWait:       45 * time.Second,
+}
+```
+
+The stream defaults to `PROTOFLOW`, with subjects under `PROTOFLOW.>`. Dotted topics work directly. A group shares one durable per topic across replicas. A different group gets an independent durable. Leave the group empty to keep previous durable names for simple topics. New durables default to three deliveries and a 30-second acknowledgement window. Choose a window long enough to finish in-process retries.
+
+An existing stream keeps its storage and retention settings. It must cover the selected namespace. Change an incompatible durable through your broker tooling or use a new group. A new durable starts at the beginning of retained history.
+
 ### HTTP (`"http"`)
 
 | Field | Purpose |
 |:------|:--------|
 | `HTTPServerAddress` | Server address for receiving messages |
 | `HTTPPublisherURL` | Base URL for publishing messages |
+| `HTTPMaxMessageBytes` | Maximum request size, 8 MiB by default. Larger requests receive HTTP 413. |
 
 ```go
 cfg := &protoflow.Config{
     PubSubSystem:      "http",
-    HTTPServerAddress: ":8080",
+    HTTPServerAddress: "127.0.0.1:8080",
     HTTPPublisherURL:  "http://localhost:8080",
     PoisonQueue:       "failed.messages",
 }
@@ -140,11 +161,23 @@ msg.Metadata.Set("protoflow_delay", "5m")   // Process after 5 minutes
 
 **Note:** See [Transport Comparison Guide](../transports/README.md) for detailed feature comparison.
 
+### PostgreSQL (`"postgres"`)
+
+Set `PostgresURL` to a PostgreSQL connection string. Protoflow creates its queue tables in the `protoflow` schema. The database role must be able to create that schema and the tables on initial startup.
+
+## Service lifecycle
+
+`TryNewService` returns configuration, transport and middleware construction errors. The HTTP message transport binds during construction. Register handlers before `Start`. Duplicate names return an error. A service can start once. For a synchronous consumer, return the result of `Start(ctx)`. For a producer in the same process, follow the [standalone example](../../examples/simple/main.go) and wait for `Running()` or a startup error. The router has subscribed its handlers when `Running()` closes.
+
+Cancel the context or call `Stop()`, then wait for `Start` to return before releasing dependencies. `Stop` is idempotent and can also dispose of a service that failed to register its handlers before startup. A custom subscriber should stop forwarding and close its output when its subscription context is cancelled.
+
 ## Common Configuration
 
 | Field | Description |
 |:------|:------------|
-| `PoisonQueue` | Dead letter queue for failed messages |
+| `PoisonQueue` | Optional queue for unprocessable messages. Empty disables the default poison middleware. |
+| `HTTPBindHost` | Numeric IPv4 or IPv6 address for the dashboard and HTTP handlers. Empty listens on all interfaces. |
+| `MetricsBindHost` | Optional address for a separate metrics listener. Shared dashboard and metrics ports require the same address. |
 | `RetryMaxRetries` | Max retry attempts (default: 5) |
 | `RetryInitialInterval` | Initial retry delay (default: 1s) |
 | `RetryMaxInterval` | Max retry backoff (default: 16s) |
@@ -153,6 +186,10 @@ msg.Metadata.Set("protoflow_delay", "5m")   // Process after 5 minutes
 | `WebUIEnabled` | Enable handler introspection API |
 | `WebUIPort` | Port for WebUI API (default: 8081) |
 | `WebUICORSAllowedOrigins` | Allowed origins for CORS (e.g., `["*"]` or `["https://example.com"]`) |
+
+The metrics and handler endpoints have no built-in authentication. Set `HTTPBindHost: "127.0.0.1"` for private development. `WebUIEnabled` exposes the read-only `/api/handlers` endpoint.
+
+CloudEvents preserve the event ID across retries. `RegisterCloudEventsHandler` accepts a display name and a positive `MaxAttempts` override. The default is three total attempts, including the first delivery. Size the retry budget to cover the intended attempts. Failed events are forwarded to `<event-type>.dead` with their original type and source. If forwarding fails, the router gets an error. Broker redelivery depends on the selected transport. SQLite, PostgreSQL and JetStream support the `PublishEventAfter` delay field.
 
 ## Configuration Validation
 
@@ -229,13 +266,13 @@ svc := protoflow.NewService(cfg, logger, ctx, protoflow.ServiceDependencies{
 ## Default Middleware Order
 
 1. Correlation ID injector
-2. Message logger
-3. Proto validation
-4. Outbox persistence
-5. OpenTelemetry tracing
-6. Prometheus metrics
+2. Message ID and size logging
+3. OpenTelemetry tracing
+4. Prometheus metrics
+5. Optional poison queue forwarder
+6. Protobuf validation
 7. Retry with exponential backoff
-8. Poison queue forwarder
+8. Outbox persistence
 9. Panic recoverer
 
 Override by setting `DisableDefaultMiddlewares: true` and providing your own `Middlewares` slice.

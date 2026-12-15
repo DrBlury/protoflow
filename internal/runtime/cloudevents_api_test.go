@@ -596,9 +596,7 @@ func TestHandleCloudEventsResult(t *testing.T) {
 		err := svc.handleCloudEventsResult(context.Background(), "test.type", evt, msg, ce.ErrDeadLetter)
 		assert.NoError(t, err) // DLQ publish acks original
 
-		// Should have published to DLQ
-		topics := pub.Topics()
-		assert.Equal(t, 1, len(topics))
+		assert.Equal(t, []string{"test.type.dead"}, pub.Topics())
 	})
 }
 
@@ -630,7 +628,7 @@ func TestSendToCloudEventsDLQ(t *testing.T) {
 		evt := ce.New("test.type", "test.source", nil)
 		err := svc.sendToCloudEventsDLQ(context.Background(), "test.type", evt, errors.New("test error"))
 
-		// Should return nil to ack original and avoid infinite loops
-		assert.NoError(t, err)
+		// Failing to forward must not acknowledge and discard the original.
+		assert.ErrorIs(t, err, pub.err)
 	})
 }

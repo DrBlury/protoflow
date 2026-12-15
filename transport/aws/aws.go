@@ -3,6 +3,7 @@ package aws
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -69,7 +70,7 @@ func Build(ctx context.Context, cfg transport.Config, logger watermill.LoggerAda
 
 	subscriber, err := createSubscriber(cfg, logger, awsCfg)
 	if err != nil {
-		return transport.Transport{}, err
+		return transport.Transport{}, errors.Join(err, publisher.Close())
 	}
 
 	return transport.Transport{

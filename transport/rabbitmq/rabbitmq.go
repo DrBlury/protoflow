@@ -3,6 +3,7 @@ package rabbitmq
 
 import (
 	"context"
+	"errors"
 
 	"github.com/ThreeDotsLabs/watermill"
 	"github.com/ThreeDotsLabs/watermill-amqp/v3/pkg/amqp"
@@ -61,7 +62,7 @@ func Build(ctx context.Context, cfg transport.Config, logger watermill.LoggerAda
 
 	subscriber, err := SubscriberFactory(amqpConfig, logger, conn)
 	if err != nil {
-		return transport.Transport{}, err
+		return transport.Transport{}, errors.Join(err, publisher.Close())
 	}
 
 	return transport.Transport{

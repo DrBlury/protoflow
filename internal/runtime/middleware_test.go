@@ -3,7 +3,9 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"net/http"
 	"testing"
 	"time"
 
@@ -621,15 +623,6 @@ func (m mockLogger) Info(msg string, fields loggingpkg.LogFields)              {
 func (m mockLogger) Error(msg string, err error, fields loggingpkg.LogFields)  {}
 func (m mockLogger) Trace(msg string, fields loggingpkg.LogFields)             {}
 
-type capturingLogger struct {
-	mockLogger
-	msgs []string
-}
-
-func (c *capturingLogger) Info(msg string, fields loggingpkg.LogFields) {
-	c.msgs = append(c.msgs, msg)
-}
-
 func TestMetricsMiddleware_Enabled(t *testing.T) {
 	t.Parallel()
 
@@ -685,7 +678,7 @@ func TestMetricsMiddleware_WithServer(t *testing.T) {
 		t.Fatalf("failed to get free port: %v", err)
 	}
 
-	logger := &capturingLogger{}
+	logger := newTestLogger()
 	wmLogger := loggingpkg.NewWatermillAdapter(logger)
 	router, err := message.NewRouter(message.RouterConfig{}, wmLogger)
 	if err != nil {
@@ -708,24 +701,36 @@ func TestMetricsMiddleware_WithServer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	go func() {
-		_ = svcWithServer.Start(ctx)
-	}()
-
-	// Give it a moment to start goroutine
-	time.Sleep(100 * time.Millisecond)
-
-	found := false
-	for _, msg := range logger.msgs {
-		if msg == "Starting HTTP server" {
-			found = true
-			break
-		}
+	result := make(chan error, 1)
+	go func() { result <- svcWithServer.Start(ctx) }()
+	select {
+	case <-svcWithServer.Running():
+	case err := <-result:
+		t.Fatalf("server exited before startup: %v", err)
+	case <-ctx.Done():
+		t.Fatal("server did not start")
 	}
-	if !found {
-		t.Logf("captured messages: %v", logger.msgs)
-		t.Error("expected 'Starting HTTP server' log")
+	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("http://127.0.0.1:%d/metrics", port), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("metrics returned %d", res.StatusCode)
+	}
+	svcWithServer.Stop()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("empty router did not stop")
 	}
 }

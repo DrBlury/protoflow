@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/ThreeDotsLabs/watermill/message"
@@ -100,29 +101,27 @@ func (s *Service) PublishEvent(ctx context.Context, evt ce.Event) error {
 		return errspkg.ErrPublisherRequired
 	}
 
-	// Validate the event
-	if err := evt.Validate(); err != nil {
-		return fmt.Errorf("invalid CloudEvent: %w", err)
-	}
+	return s.publishTo(ctx, evt.Type, evt, false)
+}
 
-	// Convert to Watermill message (internal implementation detail)
+// A retry or dead letter is a new delivery of the same event. Keep the
+// CloudEvent ID and type, but use a fresh transport ID so durable queues can
+// insert the new row before acknowledging the original.
+func (s *Service) publishTo(ctx context.Context, topic string, evt ce.Event, forwarded bool) error {
 	msg, err := toWatermillMessage(evt)
 	if err != nil {
 		return err
 	}
-
-	if ctx != nil {
-		msg.SetContext(ctx)
+	if forwarded {
+		msg.UUID = idspkg.CreateULID()
 	}
-
-	// Use event type as topic
-	topic := evt.Type
-	return s.publisher.Publish(topic, msg)
+	return s.Publish(ctx, topic, msg)
 }
 
 // PublishEventAfter publishes a CloudEvent with a delay before processing.
 func (s *Service) PublishEventAfter(ctx context.Context, evt ce.Event, delay time.Duration) error {
 	if delay > 0 {
+		evt = evt.Clone()
 		ce.SetDelay(&evt, delay)
 	}
 	return s.PublishEvent(ctx, evt)
@@ -181,58 +180,28 @@ func applyPublishOptions(evt *ce.Event, opts []PublishOption) {
 // ConsumeEvents registers a CloudEvents handler for the specified event type.
 // The handler receives CloudEvents and returns errors to control message lifecycle.
 func (s *Service) ConsumeEvents(eventType string, handler EventHandler) error {
-	if s == nil {
-		return errspkg.ErrServiceRequired
-	}
-	if handler == nil {
-		return errspkg.ErrHandlerRequired
-	}
-	if eventType == "" {
-		return errspkg.ErrConsumeMessageTypeRequired
-	}
-
-	handlerName := fmt.Sprintf("cloudevents-%s", eventType)
-
-	wmHandler := s.wrapCloudEventsHandler(eventType, handler)
-
-	s.router.AddConsumerHandler(
-		handlerName,
-		eventType, // topic = event type
-		s.subscriber,
-		wmHandler,
-	)
-
-	// Track handler info
-	s.handlersMu.Lock()
-	s.handlers = append(s.handlers, &HandlerInfo{
-		Name:         handlerName,
-		ConsumeQueue: eventType,
-		PublishQueue: "",
-	})
-	s.handlersMu.Unlock()
-
-	return nil
+	return RegisterCloudEventsHandler(s, CloudEventsHandlerRegistration{EventType: eventType, Handler: handler})
 }
 
-// wrapCloudEventsHandler wraps an EventHandler to handle retry/DLQ semantics.
-func (s *Service) wrapCloudEventsHandler(eventType string, handler EventHandler) message.NoPublishHandlerFunc {
-	return func(msg *message.Message) error {
+// The same Watermill message is used for in-process retries. Preserve the
+// attempt counter without rewriting the original CloudEvent payload.
+func (s *Service) wrapCloudEventsHandler(reg CloudEventsHandlerRegistration) message.HandlerFunc {
+	return func(msg *message.Message) ([]*message.Message, error) {
 		ctx := msg.Context()
-		if ctx == nil {
-			ctx = context.Background()
-		}
-
-		// Parse the CloudEvent
 		evt := tryFromWatermillMessage(msg)
-
-		// Increment attempt counter
-		ce.IncrementAttempt(&evt)
-
-		// Execute the handler
-		err := handler(ctx, evt)
-
-		// Classify the result and handle accordingly
-		return s.handleCloudEventsResult(ctx, eventType, evt, msg, err)
+		if reg.MaxAttempts > 0 {
+			ce.SetMaxAttempts(&evt, reg.MaxAttempts)
+		}
+		if previous, err := strconv.Atoi(msg.Metadata.Get(ce.ExtAttempt)); err == nil && previous > ce.GetAttempt(evt) {
+			ce.SetAttempt(&evt, previous)
+		}
+		attempt := ce.IncrementAttempt(&evt)
+		if msg.Metadata == nil {
+			msg.Metadata = message.Metadata{}
+		}
+		msg.Metadata.Set(ce.ExtAttempt, strconv.Itoa(attempt))
+		err := reg.Handler(ctx, evt)
+		return nil, s.handleCloudEventsResult(ctx, reg.EventType, evt, msg, err)
 	}
 }
 
@@ -268,11 +237,11 @@ func (s *Service) handleCloudEventsResult(ctx context.Context, eventType string,
 		}
 
 		// Check if transport supports delay
-		caps := transportpkg.GetCapabilities(s.Conf.PubSubSystem)
+		caps := s.GetTransportCapabilities()
 		if caps.SupportsDelay {
 			// Republish with delay
 			ce.SetDelay(&evt, delay)
-			if pubErr := s.PublishEvent(ctx, evt); pubErr != nil {
+			if pubErr := s.publishTo(ctx, eventType, evt, true); pubErr != nil {
 				s.Logger.Error("Failed to republish delayed event", pubErr, map[string]any{
 					"event_id": evt.ID,
 					"delay":    delay,
@@ -295,7 +264,16 @@ func (s *Service) handleCloudEventsResult(ctx context.Context, eventType string,
 
 // sendToCloudEventsDLQ sends an event to the dead letter queue.
 func (s *Service) sendToCloudEventsDLQ(ctx context.Context, eventType string, evt ce.Event, err error) error {
+	if ce.IsDeadLetter(evt) {
+		// Let the broker handle a failed dead-letter consumer. Never append
+		// another .dead suffix recursively.
+		return err
+	}
 	dlqTopic := ce.DLQTopic(eventType)
+	evt = evt.Clone()
+	delete(evt.Extensions, ce.ExtDelayMs)
+	delete(evt.Extensions, ce.ExtNextAttemptAt)
+	delete(evt.Extensions, "protoflow_delay")
 
 	// Prepare the event for DLQ
 	ce.PrepareForDLQ(&evt, eventType, err)
@@ -305,17 +283,15 @@ func (s *Service) sendToCloudEventsDLQ(ctx context.Context, eventType string, ev
 		"event_type": evt.Type,
 		"dlq_topic":  dlqTopic,
 		"attempts":   ce.GetAttempt(evt),
-		"error":      err.Error(),
 	})
 
 	// Publish to DLQ topic
-	if pubErr := s.PublishEvent(ctx, evt); pubErr != nil {
+	if pubErr := s.publishTo(ctx, dlqTopic, evt, true); pubErr != nil {
 		s.Logger.Error("Failed to publish to DLQ", pubErr, map[string]any{
 			"event_id":  evt.ID,
 			"dlq_topic": dlqTopic,
 		})
-		// Return nil to ack the original message and avoid infinite loops
-		return nil
+		return fmt.Errorf("forward CloudEvent to %s: %w", dlqTopic, pubErr)
 	}
 
 	// Return nil to ack the original message
@@ -327,7 +303,7 @@ func (s *Service) GetTransportCapabilities() transportpkg.Capabilities {
 	if s == nil || s.Conf == nil {
 		return transportpkg.Capabilities{}
 	}
-	return transportpkg.GetCapabilities(s.Conf.PubSubSystem)
+	return transportpkg.GetCapabilities(s.Conf.GetPubSubSystem())
 }
 
 // CloudEventsHandlerRegistration configures a CloudEvents message handler.
@@ -360,18 +336,10 @@ func RegisterCloudEventsHandler(s *Service, reg CloudEventsHandlerRegistration) 
 		reg.Name = fmt.Sprintf("cloudevents-%s", reg.EventType)
 	}
 
-	maxAttempts := reg.MaxAttempts
-	if maxAttempts <= 0 {
-		maxAttempts = ce.DefaultMaxAttempts
-	}
-
-	// Wrap the handler to inject max attempts
-	wrappedHandler := func(ctx context.Context, evt ce.Event) error {
-		ce.SetMaxAttempts(&evt, maxAttempts)
-		return reg.Handler(ctx, evt)
-	}
-
-	return s.ConsumeEvents(reg.EventType, wrappedHandler)
+	return s.registerHandler(handlerRegistration{
+		Name: reg.Name, ConsumeQueue: reg.EventType,
+		Handler: s.wrapCloudEventsHandler(reg),
+	})
 }
 
 // EventContext provides helpers for working with CloudEvents in handlers.
@@ -455,30 +423,17 @@ func toWatermillMessage(evt ce.Event) (*message.Message, error) {
 		msg.Metadata.Set("ce_dataschema", *evt.DataSchema)
 	}
 
-	// Map protoflow extensions to metadata for transport-level access
-	for k, v := range evt.Extensions {
-		switch val := v.(type) {
-		case string:
-			msg.Metadata.Set(k, val)
-		case int:
-			msg.Metadata.Set(k, fmt.Sprintf("%d", val))
-		case int64:
-			msg.Metadata.Set(k, fmt.Sprintf("%d", val))
-		case float64:
-			msg.Metadata.Set(k, fmt.Sprintf("%v", val))
-		case bool:
-			if val {
-				msg.Metadata.Set(k, "true")
-			} else {
-				msg.Metadata.Set(k, "false")
-			}
-		default:
-			if val != nil {
-				msg.Metadata.Set(k, fmt.Sprintf("%v", val))
-			}
+	// Transport metadata is textual, including numeric extension values.
+	for key, value := range evt.Extensions {
+		if value != nil {
+			msg.Metadata.Set(key, fmt.Sprint(value))
 		}
 	}
 
+	// Database transports accept duration strings. JetStream reads pf_delay_ms.
+	if delay := ce.GetDelay(evt); delay > 0 {
+		msg.Metadata.Set("protoflow_delay", delay.String())
+	}
 	return msg, nil
 }
 

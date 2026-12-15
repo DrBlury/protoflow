@@ -263,7 +263,9 @@ func (t *Transport) Subscribe(ctx context.Context, topic string) (<-chan *messag
 		t.closedMu.RUnlock()
 		return nil, fmt.Errorf("transport is closed")
 	}
-	t.closedMu.RUnlock()
+	// Keep Close from clearing subscriptions or waiting on an empty
+	// WaitGroup before the poller has been added.
+	defer t.closedMu.RUnlock()
 
 	msgChan := make(chan *message.Message)
 
@@ -338,6 +340,7 @@ func (t *Transport) fetchAndLockMessage(ctx context.Context, topic string) (int6
 	}
 
 	msg := message.NewMessage(uuid, payload)
+	msg.SetContext(ctx)
 	msg.Metadata = metadata
 	return id, msg, true
 }
@@ -426,6 +429,9 @@ func (t *Transport) nackMessage(ctx context.Context, id int64, topic string) {
 }
 
 func (t *Transport) unlockMessage(ctx context.Context, id int64) {
+	// Unlocking runs during shutdown, after cancellation of the poll loop.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	// #nosec G201 - schema name is validated/sanitized via withDefaults()
 	query := fmt.Sprintf(`UPDATE %s.messages SET locked_until = NULL WHERE id = $1`, t.config.SchemaName)
 	_, err := t.db.ExecContext(ctx, query, id)

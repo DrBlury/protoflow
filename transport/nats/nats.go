@@ -3,10 +3,14 @@ package nats
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"time"
 
 	"github.com/ThreeDotsLabs/watermill"
 	"github.com/ThreeDotsLabs/watermill-nats/v2/pkg/nats"
 	"github.com/ThreeDotsLabs/watermill/message"
+	nc "github.com/nats-io/nats.go"
 
 	"github.com/drblury/protoflow/transport"
 )
@@ -21,7 +25,37 @@ var PublisherFactory = func(cfg nats.PublisherConfig, logger watermill.LoggerAda
 
 // SubscriberFactory allows overriding the subscriber creation for testing.
 var SubscriberFactory = func(cfg nats.SubscriberConfig, logger watermill.LoggerAdapter) (message.Subscriber, error) {
-	return nats.NewSubscriber(cfg, logger)
+	conn, err := nc.Connect(cfg.URL, cfg.NatsOptions...)
+	if err != nil {
+		return nil, fmt.Errorf("connect Core NATS: %w", err)
+	}
+	s, err := nats.NewSubscriberWithNatsConn(conn, cfg.GetSubscriberSubscriptionConfig(), logger)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return &coreSubscriber{Subscriber: s, conn: conn}, nil
+}
+
+// The publisher uses a different connection. A successful QueueSubscribe
+// only writes to a local buffer. Wait for the broker's PONG after SUB before
+// the router signals readiness, or the first message can be lost.
+type coreSubscriber struct {
+	*nats.Subscriber
+	conn *nc.Conn
+}
+
+func (s *coreSubscriber) Subscribe(ctx context.Context, topic string) (<-chan *message.Message, error) {
+	out, err := s.Subscriber.Subscribe(ctx, topic)
+	if err != nil {
+		return nil, err
+	}
+	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := s.conn.FlushWithContext(wait); err != nil {
+		return nil, fmt.Errorf("confirm Core NATS subscription: %w", err)
+	}
+	return out, nil
 }
 
 // Register registers the NATS transport with the default registry.
@@ -35,9 +69,16 @@ func Register() {
 func Build(ctx context.Context, cfg transport.Config, logger watermill.LoggerAdapter) (transport.Transport, error) {
 	url := cfg.GetNATSURL()
 	marshaler := &nats.NATSMarshaler{}
+	var group string
+	if c, ok := cfg.(interface{ GetNATSConsumerGroup() string }); ok {
+		group = c.GetNATSConsumerGroup()
+	}
+	// Core NATS has no stream or JetStream consumer to bind to.
+	core := nats.JetStreamConfig{Disabled: true}
 
 	publisher, err := PublisherFactory(
 		nats.PublisherConfig{
+			JetStream: core,
 			URL:       url,
 			Marshaler: marshaler,
 		},
@@ -49,13 +90,15 @@ func Build(ctx context.Context, cfg transport.Config, logger watermill.LoggerAda
 
 	subscriber, err := SubscriberFactory(
 		nats.SubscriberConfig{
-			URL:         url,
-			Unmarshaler: marshaler,
+			JetStream:        core,
+			URL:              url,
+			Unmarshaler:      marshaler,
+			QueueGroupPrefix: group,
 		},
 		logger,
 	)
 	if err != nil {
-		return transport.Transport{}, err
+		return transport.Transport{}, errors.Join(err, publisher.Close())
 	}
 
 	return transport.Transport{

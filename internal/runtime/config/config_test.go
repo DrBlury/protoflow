@@ -1,6 +1,8 @@
 package config
 
 import (
+	"bytes"
+	"log/slog"
 	"net/url"
 	"strings"
 	"testing"
@@ -347,5 +349,38 @@ func TestConfigGetters(t *testing.T) {
 	}
 	if got := cfg.GetAWSEndpoint(); got != "http://localhost:4566" {
 		t.Errorf("GetAWSEndpoint() = %v, want %v", got, "http://localhost:4566")
+	}
+}
+
+func TestConfigStructuredLoggingAndTransportValidation(t *testing.T) {
+	const canary = "private-canary"
+	cfg := Config{
+		AWSAccessKeyID: canary, AWSSecretAccessKey: canary,
+		NATSURL:          "nats://" + canary + "@localhost",
+		HTTPPublisherURL: "https://example.com/events?value=" + canary + "#" + canary,
+		AWSEndpoint:      "http://localhost/?region=" + canary,
+		RabbitMQURL:      "invalid" + canary,
+		PostgresURL:      "dbname=test password=" + canary,
+	}
+	var out bytes.Buffer
+	slog.New(slog.NewJSONHandler(&out, nil)).Info("debug", "cfg", &cfg)
+	if strings.Contains(out.String(), canary) || strings.Contains(cfg.String(), canary) || !strings.Contains(out.String(), "example.com") {
+		t.Fatal("structured config logging did not redact values")
+	}
+	if cfg.AWSAccessKeyID != canary || cfg.GetPubSubSystem() != "channel" {
+		t.Fatal("String changed config or default transport")
+	}
+	for _, bad := range []Config{
+		{PubSubSystem: "postgres"}, {PubSubSystem: "postgresql"}, {PubSubSystem: "nats-jetstream"},
+		{PubSubSystem: "kafka", KafkaBrokers: []string{"localhost:9092"}, KafkaInitialOffset: "invalid"},
+		{PubSubSystem: "nats-jetstream", NATSURL: "nats://localhost", NATSStreamName: "my.events"},
+		{PubSubSystem: "nats-jetstream", NATSURL: "nats://localhost", NATSAckWait: -1},
+		{PubSubSystem: "nats", NATSURL: "nats://localhost", NATSConsumerGroup: "bad group"},
+		{HTTPBindHost: "host:8081"}, {HTTPMaxMessageBytes: -1},
+		{HTTPBindHost: "127.0.0.1", WebUIEnabled: true, MetricsEnabled: true, MetricsBindHost: "::1", MetricsPort: 8081},
+	} {
+		if bad.Validate() == nil {
+			t.Errorf("%s unexpectedly passed", bad.String())
+		}
 	}
 }

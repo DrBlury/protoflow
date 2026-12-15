@@ -16,7 +16,7 @@ func (s *Service) StartWebUIServer() {
 		port = 8081
 	}
 
-	s.RegisterHTTPHandler(port, "/api/handlers", http.HandlerFunc(s.handleGetHandlers))
+	s.webUIOnce.Do(func() { s.RegisterHTTPHandler(port, "/api/handlers", http.HandlerFunc(s.handleGetHandlers)) })
 }
 
 func (s *Service) handleGetHandlers(w http.ResponseWriter, r *http.Request) {
@@ -30,6 +30,7 @@ func (s *Service) handleGetHandlers(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 		allowedOrigin := s.getAllowedCORSOrigin(origin)
 		if allowedOrigin != "" {
+			w.Header().Add("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
@@ -42,7 +43,17 @@ func (s *Service) handleGetHandlers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := json.NewEncoder(w).Encode(s.handlers); err != nil {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	rows := s.handlers
+	if rows == nil {
+		rows = []*HandlerInfo{}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if err := json.NewEncoder(w).Encode(rows); err != nil {
 		s.Logger.Error("Failed to encode handlers", err, nil)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 	}

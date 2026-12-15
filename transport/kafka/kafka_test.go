@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/IBM/sarama"
 	"github.com/ThreeDotsLabs/watermill"
 	"github.com/ThreeDotsLabs/watermill-kafka/v3/pkg/kafka"
 	"github.com/ThreeDotsLabs/watermill/message"
@@ -49,11 +50,14 @@ func TestBuild(t *testing.T) {
 
 		PublisherFactory = func(cfg kafka.PublisherConfig, logger watermill.LoggerAdapter) (message.Publisher, error) {
 			assert.Equal(t, []string{"localhost:9092"}, cfg.Brokers)
+			assert.Equal(t, "shop", cfg.OverwriteSaramaConfig.ClientID)
 			return mockPub, nil
 		}
 		SubscriberFactory = func(cfg kafka.SubscriberConfig, logger watermill.LoggerAdapter) (message.Subscriber, error) {
 			assert.Equal(t, []string{"localhost:9092"}, cfg.Brokers)
+			assert.Equal(t, "shop", cfg.OverwriteSaramaConfig.ClientID)
 			assert.Equal(t, "test-group", cfg.ConsumerGroup)
+			assert.Equal(t, sarama.OffsetOldest, cfg.OverwriteSaramaConfig.Consumer.Offsets.Initial)
 			return mockSub, nil
 		}
 
@@ -111,6 +115,8 @@ type mockConfig struct {
 	consumerGroup string
 }
 
+func (m *mockConfig) GetKafkaClientID() string      { return "shop" }
+func (m *mockConfig) GetKafkaInitialOffset() string { return "oldest" }
 func (m *mockConfig) GetPubSubSystem() string       { return "kafka" }
 func (m *mockConfig) GetKafkaBrokers() []string     { return m.brokers }
 func (m *mockConfig) GetKafkaConsumerGroup() string { return m.consumerGroup }

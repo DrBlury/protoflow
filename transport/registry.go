@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/ThreeDotsLabs/watermill"
@@ -82,6 +83,7 @@ func (r *Registry) Names() []string {
 	for name := range r.builders {
 		names = append(names, name)
 	}
+	slices.Sort(names)
 	return names
 }
 

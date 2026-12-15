@@ -3,6 +3,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -11,25 +13,36 @@ import (
 // Config groups the Pub/Sub settings required to initialise the Service. Each
 // transport only uses the keys that are relevant to it.
 type Config struct {
-	// PubSubSystem selects the backing message infrastructure. Supported values:
-	// "kafka", "rabbitmq", or "aws" (SNS/SQS).
+	// PubSubSystem selects a registered transport. The zero value uses channel.
 	PubSubSystem string
 
 	// Kafka configuration.
 	KafkaBrokers       []string
 	KafkaClientID      string
 	KafkaConsumerGroup string
+	// KafkaInitialOffset sets the first offset for a new group (oldest or newest).
+	// The empty string retains the Kafka client's default.
+	KafkaInitialOffset string
 
 	// RabbitMQ configuration.
 	RabbitMQURL string
 
 	// NATS configuration.
 	NATSURL string
+	// NATSConsumerGroup shares work within a Core queue group or JetStream
+	// durable. Leave empty for Core broadcasts and legacy JetStream names.
+	NATSConsumerGroup string
+	// JetStream settings for new streams and durable subscriptions.
+	NATSStreamName string
+	NATSMaxDeliver int
+	NATSAckWait    time.Duration
 
 	// HTTP configuration.
 	HTTPServerAddress string
 	// HTTPPublisherURL is the base URL where messages will be sent.
 	HTTPPublisherURL string
+	// HTTPMaxMessageBytes caps incoming HTTP messages. Zero uses the 8 MiB default.
+	HTTPMaxMessageBytes int64
 
 	// I/O configuration.
 	// IOFile is the path to the file used for persistence.
@@ -62,6 +75,12 @@ type Config struct {
 	RetryInitialInterval time.Duration
 	RetryMaxInterval     time.Duration
 
+	// HTTPBindHost is the numeric address for registered HTTP handlers,
+	// including the dashboard and metrics. Empty preserves the wildcard bind.
+	HTTPBindHost string
+	// MetricsBindHost overrides HTTPBindHost on a dedicated metrics port.
+	MetricsBindHost string
+
 	// Metrics configuration.
 	MetricsEnabled bool
 	// MetricsPort is the port where Prometheus metrics will be exposed.
@@ -77,11 +96,23 @@ type Config struct {
 }
 
 // Getter methods to implement transport.Config interface.
-func (c *Config) GetPubSubSystem() string       { return c.PubSubSystem }
+func (c *Config) GetPubSubSystem() string {
+	if c.PubSubSystem == "" {
+		return "channel"
+	}
+	return c.PubSubSystem
+}
+func (c *Config) GetKafkaClientID() string      { return c.KafkaClientID }
+func (c *Config) GetKafkaInitialOffset() string { return c.KafkaInitialOffset }
 func (c *Config) GetKafkaBrokers() []string     { return c.KafkaBrokers }
 func (c *Config) GetKafkaConsumerGroup() string { return c.KafkaConsumerGroup }
 func (c *Config) GetRabbitMQURL() string        { return c.RabbitMQURL }
+func (c *Config) GetNATSConsumerGroup() string  { return c.NATSConsumerGroup }
+func (c *Config) GetNATSStreamName() string     { return c.NATSStreamName }
+func (c *Config) GetNATSMaxDeliver() int        { return c.NATSMaxDeliver }
+func (c *Config) GetNATSAckWait() time.Duration { return c.NATSAckWait }
 func (c *Config) GetNATSURL() string            { return c.NATSURL }
+func (c *Config) GetHTTPMaxMessageBytes() int64 { return c.HTTPMaxMessageBytes }
 func (c *Config) GetHTTPServerAddress() string  { return c.HTTPServerAddress }
 func (c *Config) GetHTTPPublisherURL() string   { return c.HTTPPublisherURL }
 func (c *Config) GetIOFile() string             { return c.IOFile }
@@ -112,22 +143,40 @@ func (c Config) String() string {
 	if copy.PostgresURL != "" {
 		copy.PostgresURL = redactURLCredentials(copy.PostgresURL)
 	}
+	copy.AWSEndpoint = redactURLCredentials(copy.AWSEndpoint)
+	copy.HTTPPublisherURL = redactURLCredentials(copy.HTTPPublisherURL)
 	// Use a type alias to avoid infinite recursion when printing
 	type configAlias Config
 	return fmt.Sprintf("%+v", configAlias(copy))
 }
 
-// redactURLCredentials masks password in URLs like amqp://user:pass@host
+// LogValue also protects structured slog handlers, which otherwise serialize
+// exported fields without consulting String.
+func (c Config) LogValue() slog.Value { return slog.StringValue(c.String()) }
+
+// redactURLCredentials hides passwords, bearer-style NATS user info, query
+// strings and fragments. Opaque DSNs are never safe to reformat.
 func redactURLCredentials(rawURL string) string {
+	if rawURL == "" {
+		return ""
+	}
 	parsed, err := url.Parse(rawURL)
-	if err != nil {
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" || strings.Contains(rawURL, ",") {
 		// If parsing fails, redact the whole thing to be safe
 		return "***REDACTED_URL***"
 	}
 	if parsed.User != nil {
 		if _, hasPassword := parsed.User.Password(); hasPassword {
 			parsed.User = url.UserPassword(parsed.User.Username(), "***REDACTED***")
+		} else if parsed.Scheme == "nats" || parsed.Scheme == "tls" || parsed.Scheme == "ws" || parsed.Scheme == "wss" {
+			parsed.User = url.User("REDACTED")
 		}
+	}
+	if parsed.RawQuery != "" {
+		parsed.RawQuery = "REDACTED"
+	}
+	if parsed.Fragment != "" {
+		parsed.Fragment = "REDACTED"
 	}
 	return parsed.String()
 }
@@ -149,6 +198,9 @@ func (c *Config) Validate() error {
 func (c *Config) validateTransport() []error {
 	switch strings.ToLower(c.PubSubSystem) {
 	case "kafka":
+		if c.KafkaInitialOffset != "" && c.KafkaInitialOffset != "oldest" && c.KafkaInitialOffset != "newest" {
+			return []error{errors.New("kafka: initial offset must be oldest or newest")}
+		}
 		if len(c.KafkaBrokers) == 0 {
 			return []error{errors.New("kafka: brokers are required")}
 		}
@@ -156,9 +208,11 @@ func (c *Config) validateTransport() []error {
 		if c.RabbitMQURL == "" {
 			return []error{errors.New("rabbitmq: URL is required")}
 		}
-	case "nats":
-		if c.NATSURL == "" {
-			return []error{errors.New("nats: URL is required")}
+	case "nats", "nats-jetstream":
+		return c.validateNATS()
+	case "postgres", "postgresql":
+		if c.PostgresURL == "" {
+			return []error{errors.New("postgres: URL is required")}
 		}
 	case "aws":
 		if c.AWSRegion == "" {
@@ -166,6 +220,24 @@ func (c *Config) validateTransport() []error {
 		}
 	}
 	// http, io, channel, gochannel, "", and custom transports have no required config
+	return nil
+}
+
+func (c *Config) validateNATS() []error {
+	if c.NATSURL == "" {
+		return []error{errors.New("nats: URL is required")}
+	}
+	if strings.ContainsAny(c.NATSConsumerGroup, " \t\r\n\x00") {
+		return []error{errors.New("nats: invalid consumer group")}
+	}
+	if strings.EqualFold(c.PubSubSystem, "nats-jetstream") {
+		if strings.ContainsAny(c.NATSStreamName, ". *>/\\\t\r\n\x00") {
+			return []error{errors.New("nats: invalid JetStream stream name")}
+		}
+		if c.NATSMaxDeliver < 0 || c.NATSAckWait < 0 {
+			return []error{errors.New("nats: max deliveries and ack wait cannot be negative")}
+		}
+	}
 	return nil
 }
 
@@ -190,6 +262,23 @@ func (c *Config) validateRetry() []error {
 // validatePorts checks port configuration values.
 func (c *Config) validatePorts() []error {
 	var errs []error
+	for _, host := range []string{c.HTTPBindHost, c.MetricsBindHost} {
+		if host != "" {
+			if _, err := netip.ParseAddr(host); err != nil {
+				errs = append(errs, errors.New("HTTP bind host must be an IPv4 or IPv6 address"))
+			}
+		}
+	}
+	webPort := c.WebUIPort
+	if webPort == 0 {
+		webPort = 8081
+	}
+	if c.WebUIEnabled && c.MetricsEnabled && webPort == c.MetricsPort && c.MetricsBindHost != "" && c.MetricsBindHost != c.HTTPBindHost {
+		errs = append(errs, errors.New("dashboard and metrics sharing a port must use the same bind address"))
+	}
+	if c.HTTPMaxMessageBytes < 0 {
+		errs = append(errs, errors.New("HTTP message limit must not be negative"))
+	}
 	if c.MetricsPort < 0 || c.MetricsPort > 65535 {
 		errs = append(errs, fmt.Errorf("metrics: invalid port %d", c.MetricsPort))
 	}

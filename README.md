@@ -16,18 +16,22 @@
 | --- | --- |
 | Subscribe | Bind `orders.created` to a handler for `*models.OrderCreated`. Start with an in-memory channel to try it locally. |
 | Process | Read the decoded message from `evt.Payload`. Use the event logger to record the order ID and OpenTelemetry to trace the call. |
-| Recover | Retry transient failures with exponential backoff. Route exhausted messages to `orders.poison` for inspection. |
+| Recover | Retry transient failures with exponential backoff. Route unprocessable protobuf messages to `orders.poison` for inspection. |
 
 Use [Hatch](https://github.com/DrBlury/hatch) to scaffold a service, or add Protoflow to an existing Go module below.
 
 ## Quick Start
 
-1. **Install**: `go get github.com/drblury/protoflow` (Go 1.26.0+).
-2. **Configure**: Set up `protoflow.Config`.
-3. **Launch**: Create a `Service`, register your handlers, and `Start`.
+Run a complete round trip from a checkout with Go 1.26 or later. The [example](examples/simple/main.go) subscribes, publishes an order through an in-memory channel, prints `Receipt created for order-1042` and shuts down.
+
+```sh
+go run ./examples/simple
+```
+
+To add Protoflow to a service, run `go get github.com/drblury/protoflow`. The following example uses your generated `models.OrderCreated` type.
 
 ```go
-// 1. Configure your transport (Kafka, RabbitMQ, AWS, NATS, HTTP, IO, Channel)
+// 1. Choose a built-in transport. No registration import is needed.
 cfg := &protoflow.Config{
     PubSubSystem: "channel", // Use in-memory channel for testing
     PoisonQueue:  "orders.poison",
@@ -35,21 +39,29 @@ cfg := &protoflow.Config{
 
 // 2. Use your preferred logger (slog, logrus, zerolog, etc.)
 logger := protoflow.NewSlogServiceLogger(slog.Default())
-svc := protoflow.NewService(cfg, logger, ctx, protoflow.ServiceDependencies{})
+svc, err := protoflow.TryNewService(cfg, logger, ctx, protoflow.ServiceDependencies{})
+if err != nil {
+    return err
+}
+defer svc.Stop()
 
 // 3. Register a strongly-typed handler
-must(protoflow.RegisterProtoHandler(svc, protoflow.ProtoHandlerRegistration[*models.OrderCreated]{
+if err := protoflow.RegisterProtoHandler(svc, protoflow.ProtoHandlerRegistration[*models.OrderCreated]{
     Name:         "orders-created",
     ConsumeQueue: "orders.created",
     Handler: func(ctx context.Context, evt protoflow.ProtoMessageContext[*models.OrderCreated]) ([]protoflow.ProtoMessageOutput, error) {
         evt.Logger.Info("Order received", protoflow.LogFields{"id": evt.Payload.OrderId})
         return nil, nil
     },
-}))
+}); err != nil {
+    return err
+}
 
-// 4. Start the service
-go func() { _ = svc.Start(ctx) }()
+// 4. Run until cancellation or a shutdown signal.
+return svc.Start(ctx)
 ```
+
+When publishing in the same process, run `Start` in a goroutine and select between `svc.Running()`, the result of `Start` and your context. The example shows how to avoid losing the first message and how to handle a failed startup.
 
 Want to emit events? Need metadata handling? Check out the [Handlers Guide](docs/handlers/README.md).
 
@@ -61,21 +73,20 @@ Want to emit events? Need metadata handling? Check out the [Handlers Guide](docs
 | Kafka | `"kafka"` | High-throughput streaming |
 | RabbitMQ | `"rabbitmq"` | Traditional message queuing |
 | AWS SNS/SQS | `"aws"` | Cloud-native pub/sub |
-| NATS | `"nats"` | High-performance messaging |
+| Core NATS | `"nats"` | Live fan-out or queue groups |
+| NATS JetStream | `"nats-jetstream"` | Durable subscriptions and delayed delivery |
+| SQLite | `"sqlite"` | Embedded persistent queues |
+| PostgreSQL | `"postgres"` | Shared SQL queues |
 | HTTP | `"http"` | Request/response patterns |
 | File I/O | `"io"` | Simple message persistence |
 
 ## Default Middleware Stack
 
-1. **Correlation ID**: Injects tracing IDs into message metadata
-2. **Message Logging**: Debug logging with payload and metadata
-3. **Proto Validation**: Schema validation for protobuf messages
-4. **Outbox Pattern**: Reliable message delivery via OutboxStore
-5. **OpenTelemetry Tracing**: Distributed tracing with span propagation
-6. **Prometheus Metrics**: Request counts and latencies
-7. **Retry with Backoff**: Configurable exponential backoff
-8. **Poison Queue**: Dead letter queue for unprocessable messages
-9. **Panic Recovery**: Converts panics to errors for graceful handling
+The default chain adds correlation IDs, logs message IDs and sizes, starts OpenTelemetry spans and records Prometheus metrics when enabled. An optional poison queue wraps protobuf validation and handling. Transient errors use exponential backoff. Outgoing messages go through the configured outbox. The innermost middleware converts handler panics into errors.
+
+CloudEvents use `<event-type>.dead` for dead letters. Forwarded events retain their original ID and type. Each forwarded delivery has its own transport ID. A failed forward returns an error to the router.
+
+See [configuration and delivery settings](docs/configuration/README.md) for retry limits, listener addresses, JetStream durability and custom middleware.
 
 ## Logging
 

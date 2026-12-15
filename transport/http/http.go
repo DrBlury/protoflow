@@ -3,7 +3,10 @@ package http
 
 import (
 	"context"
+	"errors"
 	nethttp "net/http"
+	"strings"
+	"time"
 
 	"github.com/ThreeDotsLabs/watermill"
 	"github.com/ThreeDotsLabs/watermill-http/v2/pkg/http"
@@ -22,7 +25,7 @@ var PublisherFactory = func(config http.PublisherConfig, logger watermill.Logger
 
 // SubscriberFactory allows overriding the subscriber creation for testing.
 var SubscriberFactory = func(addr string, config http.SubscriberConfig, logger watermill.LoggerAdapter) (message.Subscriber, error) {
-	return http.NewSubscriber(addr, config, logger)
+	return newSubscriber(addr, config.UnmarshalMessageFunc, logger)
 }
 
 // Register registers the HTTP transport with the default registry.
@@ -35,13 +38,22 @@ func Register() {
 // Build creates a new HTTP transport.
 func Build(ctx context.Context, cfg transport.Config, logger watermill.LoggerAdapter) (transport.Transport, error) {
 	serverAddr := cfg.GetHTTPServerAddress()
-	publisherURL := cfg.GetHTTPPublisherURL()
+	publisherURL := strings.TrimRight(cfg.GetHTTPPublisherURL(), "/") + "/"
+	limit := int64(8 << 20)
+	if c, ok := cfg.(interface{ GetHTTPMaxMessageBytes() int64 }); ok && c.GetHTTPMaxMessageBytes() > 0 {
+		limit = c.GetHTTPMaxMessageBytes()
+	}
 
 	publisher, err := PublisherFactory(
 		http.PublisherConfig{
+			Client:                            &nethttp.Client{Timeout: 15 * time.Second},
+			DoNotLogResponseBodyOnServerError: true,
 			MarshalMessageFunc: func(topic string, msg *message.Message) (*nethttp.Request, error) {
-				url := publisherURL + topic
-				return http.DefaultMarshalMessageFunc(url, msg)
+				req, err := http.DefaultMarshalMessageFunc(publisherURL+strings.TrimLeft(topic, "/"), msg)
+				if err != nil {
+					return nil, err
+				}
+				return req.WithContext(msg.Context()), nil
 			},
 		},
 		logger,
@@ -53,22 +65,16 @@ func Build(ctx context.Context, cfg transport.Config, logger watermill.LoggerAda
 	subscriber, err := SubscriberFactory(
 		serverAddr,
 		http.SubscriberConfig{
-			UnmarshalMessageFunc: http.DefaultUnmarshalMessageFunc,
+			UnmarshalMessageFunc: func(topic string, r *nethttp.Request) (*message.Message, error) {
+				r.Body = nethttp.MaxBytesReader(nil, r.Body, limit)
+				return http.DefaultUnmarshalMessageFunc(topic, r)
+			},
 		},
 		logger,
 	)
 	if err != nil {
-		return transport.Transport{}, err
+		return transport.Transport{}, errors.Join(err, publisher.Close())
 	}
-
-	// Start HTTP server in background if subscriber is the right type
-	go func() {
-		if s, ok := subscriber.(*http.Subscriber); ok {
-			if err := s.StartHTTPServer(); err != nil {
-				logger.Error("Failed to start HTTP subscriber server", err, nil)
-			}
-		}
-	}()
 
 	return transport.Transport{
 		Publisher:  publisher,

@@ -2,13 +2,21 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"net"
 	"net/http"
+	"os"
+	"os/signal"
+	"slices"
+	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/ThreeDotsLabs/watermill/message"
-	"github.com/ThreeDotsLabs/watermill/message/router/plugin"
+
 	"google.golang.org/protobuf/proto"
 
 	configpkg "github.com/drblury/protoflow/internal/runtime/config"
@@ -61,11 +69,14 @@ type Service struct {
 	handlers   []*HandlerInfo
 	handlersMu sync.RWMutex
 
-	httpServers    map[int]*http.ServeMux
-	runningServers []*http.Server
-	httpServersMu  sync.Mutex
-	httpCtx        context.Context
-	httpCancel     context.CancelFunc
+	httpServers                     map[int]*http.ServeMux
+	runningServers                  []*http.Server
+	httpServersMu                   sync.Mutex
+	httpCtx                         context.Context
+	httpCancel                      context.CancelFunc
+	webUIOnce                       sync.Once
+	stopped                         bool
+	closePublisher, closeSubscriber func() error
 
 	errorClassifier ErrorClassifier
 	resourceTracker *resourceTracker
@@ -101,8 +112,9 @@ func TryNewService(conf *configpkg.Config, log loggingpkg.ServiceLogger, ctx con
 	wmLogger := loggingpkg.NewWatermillAdapter(log)
 	log.Info("Creating event service",
 		loggingpkg.LogFields{
-			"pubsub_system": conf.PubSubSystem,
-			"config":        conf,
+			"pubsub_system":     conf.GetPubSubSystem(),
+			"metrics_enabled":   conf.MetricsEnabled,
+			"dashboard_enabled": conf.WebUIEnabled,
 		})
 
 	s := &Service{
@@ -129,46 +141,93 @@ func TryNewService(conf *configpkg.Config, log loggingpkg.ServiceLogger, ctx con
 		return nil, fmt.Errorf("failed to build transport: %w", err)
 	}
 
-	s.publisher = transport.Publisher
-	s.subscriber = transport.Subscriber
+	s.ownTransport(transport)
 
 	router, err := message.NewRouter(message.RouterConfig{}, wmLogger)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create router: %w", err)
+		return nil, errors.Join(fmt.Errorf("failed to create router: %w", err), s.releaseTransport())
 	}
 
 	s.router = router
-	s.router.AddPlugin(plugin.SignalsHandler)
-
-	s.registerConfiguredMiddlewares(deps)
+	if err = s.registerConfiguredMiddlewares(deps); err != nil {
+		return nil, errors.Join(err, s.releaseTransport())
+	}
 
 	return s, nil
 }
 
-// Start runs the underlying Watermill router until the provided context is cancelled.
-func (s *Service) Start(ctx context.Context) error {
-	s.httpCtx, s.httpCancel = context.WithCancel(ctx)
-	s.StartWebUIServer()
-	s.startHTTPServers()
+// Running closes after the router has subscribed its handlers. Also wait on
+// the result of Start, which can fail before the service becomes ready.
+func (s *Service) Running() <-chan struct{} { return s.router.Running() }
 
-	// Start shutdown watcher
-	go func() {
-		<-ctx.Done()
-		s.stopHTTPServers()
+// Start binds the registered HTTP listeners and runs the router until the
+// context is cancelled, Stop is called, or the process receives SIGINT/SIGTERM.
+// A service can be started once. Start waits for shutdown before returning.
+func (s *Service) Start(parent context.Context) (result error) {
+	ctx, cancel := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	s.httpServersMu.Lock()
+	if s.httpCancel != nil || s.stopped {
+		s.httpServersMu.Unlock()
+		return errors.New("protoflow: service has already been started or stopped")
+	}
+	s.httpCtx, s.httpCancel = ctx, cancel
+	s.httpServersMu.Unlock()
+	defer func() {
+		s.Stop()
+		result = errors.Join(result, s.releaseTransport())
 	}()
-
-	return routerRun(s.router, ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.StartWebUIServer()
+	if err := s.startHTTPServers(ctx); err != nil {
+		return err
+	}
+	return s.runRouter(ctx)
 }
 
-// Stop gracefully shuts down HTTP servers. Called automatically when the context passed to Start is cancelled.
+// An empty Watermill router never sees a subscriber exit. Explicitly close
+// it on cancellation, but only once initialization has finished. A failed
+// subscription or plugin must also release the watcher.
+func (s *Service) runRouter(ctx context.Context) error {
+	returned := make(chan struct{})
+	watcher := make(chan error, 1)
+	go func() {
+		select {
+		case <-s.Running():
+			select {
+			case <-ctx.Done():
+				watcher <- s.router.Close()
+				return
+			case <-returned:
+			}
+		case <-returned:
+		}
+		watcher <- nil
+	}()
+	err := routerRun(s.router, ctx)
+	close(returned)
+	return errors.Join(err, <-watcher)
+}
+
+// Stop requests router shutdown and stops the HTTP listeners. It is safe to
+// call concurrently. Wait for Start to return before releasing dependencies.
+// If Start was never called, Stop releases the transport and prevents startup.
 func (s *Service) Stop() {
-	if s.httpCancel != nil {
-		s.httpCancel()
+	s.httpServersMu.Lock()
+	cancel := s.httpCancel
+	s.stopped = true
+	s.httpServersMu.Unlock()
+	if cancel != nil {
+		cancel()
+	} else if err := s.releaseTransport(); err != nil {
+		s.Logger.Error("Failed to close unused transport", err, nil)
 	}
 	s.stopHTTPServers()
 }
 
-func (s *Service) registerConfiguredMiddlewares(deps ServiceDependencies) {
+func (s *Service) registerConfiguredMiddlewares(deps ServiceDependencies) error {
 	var defaults []MiddlewareRegistration
 	if !deps.DisableDefaultMiddlewares {
 		defaults = DefaultMiddlewares()
@@ -183,9 +242,10 @@ func (s *Service) registerConfiguredMiddlewares(deps ServiceDependencies) {
 			if name == "" {
 				name = "anonymous_middleware"
 			}
-			panic(fmt.Sprintf("failed to register middleware %s: %v", name, err))
+			return fmt.Errorf("failed to register middleware %s: %w", name, err)
 		}
 	}
+	return nil
 }
 
 func (s *Service) getErrorClassifier() ErrorClassifier {
@@ -215,6 +275,9 @@ func (s *Service) Publish(ctx context.Context, topic string, msgs ...*message.Me
 		return errspkg.ErrTopicRequired
 	}
 	for _, msg := range msgs {
+		if msg == nil {
+			return errors.New("protoflow: cannot publish a nil message")
+		}
 		if ctx != nil {
 			msg.SetContext(ctx)
 		}
@@ -239,30 +302,43 @@ func (s *Service) RegisterHTTPHandler(port int, pattern string, handler http.Han
 	mux.Handle(pattern, handler)
 }
 
-func (s *Service) startHTTPServers() {
+func (s *Service) startHTTPServers(ctx context.Context) error {
 	s.httpServersMu.Lock()
 	defer s.httpServersMu.Unlock()
-
-	for port, mux := range s.httpServers {
-		addr := fmt.Sprintf(":%d", port)
-		s.Logger.Info("Starting HTTP server", loggingpkg.LogFields{"address": addr})
-
-		// Configure server with security timeouts to prevent slowloris attacks
-		server := &http.Server{
-			Addr:         addr,
-			Handler:      mux,
-			ReadTimeout:  15 * time.Second,
-			WriteTimeout: 15 * time.Second,
-			IdleTimeout:  60 * time.Second,
+	// Bind the entire set before launching goroutines. If any address is
+	// unavailable, release the acquired ports and leave the router stopped.
+	ports := slices.Sorted(maps.Keys(s.httpServers))
+	listeners := make([]net.Listener, 0, len(ports))
+	for _, port := range ports {
+		host := s.Conf.HTTPBindHost
+		if s.Conf.MetricsEnabled && port == s.Conf.MetricsPort && s.Conf.MetricsBindHost != "" {
+			host = s.Conf.MetricsBindHost
 		}
-		s.runningServers = append(s.runningServers, server)
-
-		go func(srv *http.Server) {
-			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				s.Logger.Error("Failed to start HTTP server", err, loggingpkg.LogFields{"address": srv.Addr})
+		addr := net.JoinHostPort(host, strconv.Itoa(port))
+		ln, err := new(net.ListenConfig).Listen(ctx, "tcp", addr)
+		if err != nil {
+			for _, open := range listeners {
+				_ = open.Close()
 			}
-		}(server)
+			return fmt.Errorf("protoflow: listen on %s: %w", addr, err)
+		}
+		listeners = append(listeners, ln)
 	}
+	for i, ln := range listeners {
+		server := &http.Server{
+			Addr: ln.Addr().String(), Handler: s.httpServers[ports[i]],
+			ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second,
+		}
+		s.Logger.Info("Starting HTTP server", loggingpkg.LogFields{"address": server.Addr})
+		s.runningServers = append(s.runningServers, server)
+		go func() {
+			if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				s.Logger.Error("HTTP server stopped", err, loggingpkg.LogFields{"address": server.Addr})
+				s.httpCancel()
+			}
+		}()
+	}
+	return nil
 }
 
 func (s *Service) stopHTTPServers() {
@@ -272,7 +348,8 @@ func (s *Service) stopHTTPServers() {
 	for _, srv := range s.runningServers {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := srv.Shutdown(ctx); err != nil {
-			s.Logger.Error("Failed to gracefully shutdown HTTP server", err, loggingpkg.LogFields{"address": srv.Addr})
+			_ = srv.Close()
+			s.Logger.Error("Failed to gracefully shut down HTTP server", err, loggingpkg.LogFields{"address": srv.Addr})
 		}
 		cancel()
 	}
