@@ -256,7 +256,17 @@ test(
           t.skip("WebKit requires the user's normal home and default keychain");
           return;
         }
-        const engine = await { chromium, firefox, webkit }[name].launch();
+        // In the Linux GitHub container /github/home belongs to the runner,
+        // which prevents Firefox starting under the container account.
+        const launch = {};
+        if (
+          name === "firefox" &&
+          process.platform === "linux" &&
+          process.env.GITHUB_ACTIONS
+        ) {
+          launch.env = { ...process.env, HOME: userInfo().homedir };
+        }
+        const engine = await { chromium, firefox, webkit }[name].launch(launch);
         try {
           for (const [width, scheme] of [
             [1280, "light"],
