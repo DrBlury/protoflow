@@ -81,7 +81,9 @@ err := protoflow.RegisterJSONHandler(svc, protoflow.JSONHandlerRegistration[*Inc
 })
 ```
 
-**Note:** JSON types must be pointer types (`*IncomingOrder`, not `IncomingOrder`).
+The JSON input must be a pointer such as `*IncomingOrder`. Outputs may be values or pointers. The encoder accepts `false`, `0` and `""` and rejects nil payloads. Register a publish queue when returning output messages.
+
+A configured protobuf validator checks the registered input type of each typed protobuf consumer. JSON and CloudEvents handlers can coexist in that service. Raw handlers use `MetadataKeyEventSchema` and the registered protobuf schema list when validation is enabled.
 
 ## Message Context
 
@@ -120,7 +122,9 @@ value := evt.Get("custom_key")
 
 ## Publishing Events Outside Handlers
 
-Use `Service.PublishProto` to publish from HTTP handlers, cron jobs, etc.:
+Pair `Service.PublishJSON` with a JSON handler, `Service.PublishProto` with a protobuf handler, or `Service.PublishData` with a CloudEvents consumer. See [HTTP requests to events](../http-to-events.md) for a runnable receiver and the APIWeaver request ID bridge.
+
+For a generated protobuf message, set an explicit event source in metadata.
 
 ```go
 metadata := protoflow.Metadata{
@@ -148,85 +152,33 @@ protoflow.RegisterMessageHandler(svc, protoflow.MessageHandlerRegistration{
 })
 ```
 
-## Error Handling
+## Delivery and failure handling
 
-### Retryable Errors
+| Outcome | Return from the handler | Default effect |
+| --- | --- | --- |
+| Success | `nil, nil` for a typed consumer | Acknowledge the input |
+| Transient error | `nil, err` | Retry with bounded exponential backoff |
+| Invalid JSON or protobuf | Decoder returns a `*protoflow.DecodeError` | Skip local retries and use the configured poison queue |
+| Permanent business rejection | `nil, protoflow.ErrUnprocessable` | Skip local retries and use the configured poison queue |
+| Failed CloudEvent | `protoflow.ErrDeadLetter` | Forward to `<event-type>.dead` |
 
-Return an error to trigger the retry middleware:
+For typed handlers, a missing poison queue leaves the error with the router. Broker redelivery policy still applies. Never include a payload, token or connection URL in an error that could reach a broker. Use `errors.As` for codec details when debugging with disposable data.
 
-```go
-Handler: func(ctx context.Context, evt ...) ([]..., error) {
-    if err := doSomething(); err != nil {
-        return nil, err // Will be retried
-    }
-    return nil, nil
-}
-```
+Poison forwarding assigns a fresh delivery UUID because the source delivery may still occupy a row in SQLite or PostgreSQL. Read `msg.Metadata.Get(protoflow.MetadataKeyOriginalUUID)` to locate the source. The correlation ID and payload survive forwarding. A failure to forward returns an error. A poison consumer that fails will not create another copy on its own poison topic.
 
-### Non-Retryable Errors
+For custom middleware, wrap retry in `PoisonQueueWithMetrics(filter, metrics)` to count successful forwards after the retry budget expires. Place `JobHooksMiddleware` inside retry to observe each attempt. The [hooks](../../examples/hooks/main.go) and [metrics](../../examples/dlq_metrics/main.go) examples show the ordering.
 
-Return `UnprocessableEventError` to send directly to the poison queue:
+## Logging and metadata
 
-```go
-Handler: func(ctx context.Context, evt ...) ([]..., error) {
-    if !isValid(evt.Payload) {
-        return nil, &protoflow.UnprocessableEventError{
-            // Message goes to poison queue without retry
-        }
-    }
-    return nil, nil
-}
-```
-
-## Logging in Handlers
-
-Use the context logger for structured logging:
+Use `protoflow.NewSlogServiceLogger(slog.Default())` with the standard library. The typed message exposes `evt.Logger`. Keep structured fields small and stable.
 
 ```go
-Handler: func(ctx context.Context, evt protoflow.ProtoMessageContext[*models.Order]) ([]protoflow.ProtoMessageOutput, error) {
-    // Simple log
-    evt.Logger.Info("Processing order", protoflow.LogFields{
-        "order_id": evt.Payload.OrderId,
-    })
-
-    // Error logging
-    if err := process(); err != nil {
-        evt.Logger.Error("Processing failed", err, protoflow.LogFields{
-            "order_id": evt.Payload.OrderId,
-        })
-        return nil, err
-    }
-
-    return nil, nil
-}
+evt.Logger.Info("Order received", protoflow.LogFields{
+    "order_id": evt.Payload.OrderId,
+    "correlation_id": evt.CorrelationID(),
+})
 ```
 
-## Metadata Constants
+Nil output metadata inherits the incoming headers. To limit propagation to an allowlist, construct fresh metadata such as `protoflow.NewMetadata("origin", "worker")`. The default middleware carries the request ID across the boundary. Set `protoflow.MetadataKeyCorrelationID` on the output to choose a different ID explicitly.
 
-Use standard metadata keys:
-
-```go
-const (
-    protoflow.MetadataKeyCorrelationID = "correlation_id"
-    protoflow.MetadataKeyEventSchema   = "event_message_schema"
-    protoflow.MetadataKeyQueueDepth    = "queue_depth"
-    protoflow.MetadataKeyEnqueuedAt    = "enqueued_at"
-    protoflow.MetadataKeyTraceID       = "trace_id"
-    protoflow.MetadataKeySpanID        = "span_id"
-)
-```
-
-## Service Logger Adapters
-
-`NewService` requires a `ServiceLogger`. Wrap your existing logger:
-
-```go
-// Standard library slog
-logger := protoflow.NewSlogServiceLogger(slog.Default())
-
-// Entry-style loggers (logrus, zerolog)
-entry := logrus.NewEntry(logrus.StandardLogger())
-logger := protoflow.NewEntryServiceLogger(entry)
-```
-
-The logger is passed to all handlers via the message context.
+Use `MetadataKeyEventSchema`, `MetadataKeyQueueDepth`, `MetadataKeyEnqueuedAt`, `MetadataKeyTraceID` and `MetadataKeySpanID` instead of hard-coding their wire names. Record request IDs in logs or traces. Keep them out of metric labels.

@@ -42,16 +42,12 @@ func run(ctx context.Context) error {
 		return err
 	}
 
-	// Subscribe before publishing the first event. A startup failure can occur
-	// before Running closes, so also wait for Start to return.
+	// A listener or subscription failure wakes WaitReady immediately.
 	done := make(chan error, 1)
 	go func() { done <- svc.Start(ctx) }()
-	select {
-	case <-svc.Running():
-	case err := <-done:
-		return errors.Join(errors.New("stopped before subscribing"), err)
-	case <-ctx.Done():
-		return ctx.Err()
+	if err := svc.WaitReady(ctx); err != nil {
+		svc.Stop()
+		return errors.Join(err, <-done)
 	}
 
 	msg := message.NewMessage(protoflow.NewEventID(), []byte("order-1042"))

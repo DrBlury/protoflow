@@ -167,9 +167,34 @@ Set `PostgresURL` to a PostgreSQL connection string. Protoflow creates its queue
 
 ## Service lifecycle
 
-`TryNewService` returns configuration, transport and middleware construction errors. The HTTP message transport binds during construction. Register handlers before `Start`. Duplicate names return an error. A service can start once. For a synchronous consumer, return the result of `Start(ctx)`. For a producer in the same process, follow the [standalone example](../../examples/simple/main.go) and wait for `Running()` or a startup error. The router has subscribed its handlers when `Running()` closes.
+Use `TryNewService` for configuration, transport and middleware construction errors. The HTTP message transport binds during construction. Register handlers, HTTP routes and middleware before `Start`. Check every registration error. Handler names must be unique. Dispose of an unused service with `Stop` if registration fails.
 
-Cancel the context or call `Stop()`, then wait for `Start` to return before releasing dependencies. `Stop` is idempotent and can also dispose of a service that failed to register its handlers before startup. A custom subscriber should stop forwarding and close its output when its subscription context is cancelled.
+For a dedicated worker, return `svc.Start(ctx)`. For a service that also publishes or serves HTTP, run `Start` in a separate goroutine. The [standalone example](../../examples/simple/main.go) demonstrates the full startup and shutdown path.
+
+```go
+done := make(chan error, 1)
+go func() { done <- svc.Start(ctx) }()
+startup, cancel := context.WithTimeout(ctx, 10*time.Second)
+err := svc.WaitReady(startup)
+cancel()
+if err != nil {
+    svc.Stop()
+    return errors.Join(err, <-done)
+}
+// Begin serving. Monitor done for unexpected exits.
+// After draining requests, call svc.Stop() and collect <-done once.
+```
+
+| API | Meaning |
+| --- | --- |
+| `WaitReady(ctx)` | Blocks until subscription, startup failure, shutdown or the caller's deadline |
+| `Ready(ctx)` | Returns immediately. Suitable for a local readiness probe. No broker round trip |
+| `Running()` | One-time signal that subscriptions succeeded. It stays closed after shutdown and can remain open on failed startup |
+| `Stop()` | Requests shutdown. Safe to repeat, including before startup |
+
+Use `errors.Is` to distinguish `ErrServiceNotReady`, `ErrServiceStopped` and the caller's context errors. A failed startup can expose the underlying cause through `WaitReady`. The result of `Start` also reports shutdown errors. Starting the same service twice or registering handlers while it is running returns `ErrServiceStarted`.
+
+Cancel the context or call `Stop()`, then collect `Start`'s result before releasing dependencies. A custom subscriber should stop forwarding and close its output when its subscription context is cancelled. Always check individual publish errors. A ready local process can still lose its broker connection.
 
 ## Common Configuration
 
@@ -241,7 +266,7 @@ svc := protoflow.NewService(cfg, logger, ctx, protoflow.ServiceDependencies{
 | `Middlewares` | `[]MiddlewareRegistration` | Additional middleware |
 | `DisableDefaultMiddlewares` | `bool` | Skip default middleware stack |
 | `TransportFactory` | `TransportFactory` | Custom transport implementation |
-| `ErrorClassifier` | `ErrorClassifier` | Classify errors for retry logic |
+| `ErrorClassifier` | `ErrorClassifier` | Classify errors in handler statistics |
 
 ## Custom Transports
 

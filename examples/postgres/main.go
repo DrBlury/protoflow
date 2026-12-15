@@ -8,14 +8,15 @@
 //
 // Start PostgreSQL and set PGPASSWORD for the local client:
 //
-//	export PGPASSWORD="$(openssl rand -hex 16)"
-//	docker run -d -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD="$PGPASSWORD" -e POSTGRES_DB=protoflow postgres:16
+//		export PGPASSWORD="$(openssl rand -hex 16)"
+//	 export POSTGRES_PASSWORD="$PGPASSWORD"
+//	 pg=$(docker run --rm -d -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD -e POSTGRES_DB=protoflow postgres:16-alpine)
+//	 trap 'docker rm -f "$pg" >/dev/null' EXIT
 package main
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"os"
 	"time"
@@ -25,7 +26,7 @@ import (
 )
 
 func main() {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	logger := protoflow.NewSlogServiceLogger(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
@@ -44,6 +45,7 @@ func main() {
 	}
 
 	svc := protoflow.NewService(cfg, logger, ctx, protoflow.ServiceDependencies{})
+	defer svc.Stop()
 
 	// Register a handler for orders
 	err := protoflow.RegisterMessageHandler(svc, protoflow.MessageHandlerRegistration{
@@ -58,12 +60,6 @@ func main() {
 	// Publish some sample messages
 	go publishExampleMessages(ctx, svc, logger)
 
-	// Run for a bit to demonstrate features
-	go func() {
-		time.Sleep(15 * time.Second)
-		cancel()
-	}()
-
 	if err := svc.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Error("service stopped with error", err, nil)
 	}
@@ -74,8 +70,8 @@ func main() {
 func createOrderHandler(logger protoflow.ServiceLogger) func(msg *message.Message) ([]*message.Message, error) {
 	return func(msg *message.Message) ([]*message.Message, error) {
 		logger.Info("📥 Processing order", protoflow.LogFields{
-			"uuid":    msg.UUID,
-			"payload": string(msg.Payload),
+			"uuid":          msg.UUID,
+			"payload_bytes": len(msg.Payload),
 		})
 
 		// Simulate some processing
@@ -83,7 +79,7 @@ func createOrderHandler(logger protoflow.ServiceLogger) func(msg *message.Messag
 
 		// Simulate failures for messages containing "fail"
 		if string(msg.Payload) == "fail-order" {
-			return nil, fmt.Errorf("simulated order processing failure")
+			return nil, protoflow.ErrUnprocessable
 		}
 
 		logger.Info("✅ Order processed successfully", protoflow.LogFields{
@@ -94,7 +90,10 @@ func createOrderHandler(logger protoflow.ServiceLogger) func(msg *message.Messag
 }
 
 func publishExampleMessages(ctx context.Context, svc *protoflow.Service, logger protoflow.ServiceLogger) {
-	time.Sleep(500 * time.Millisecond) // Wait for service to start
+	if err := svc.WaitReady(ctx); err != nil {
+		slog.Error("worker startup failed", "error", err)
+		return
+	}
 
 	// Publish immediate orders
 	orders := []string{"order-001", "order-002", "fail-order", "order-003"}

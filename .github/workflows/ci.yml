@@ -9,6 +9,9 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   GO_VERSION_FILE: go.mod
 
@@ -19,6 +22,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5.0.0
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v6.0.0
@@ -29,6 +34,11 @@ jobs:
       - name: Download modules
         working-directory: .
         run: go mod download
+
+      - name: Check module files and run vet
+        run: |
+          go mod tidy -diff
+          go vet ./...
 
       - name: Run golangci-lint
         uses: ./.github/actions/run-golangci-lint
@@ -41,23 +51,10 @@ jobs:
         run: go run ./examples/simple
 
       - name: Test with race detection, NATS, JetStream and PostgreSQL
-        run: |
-          set -euo pipefail
-          export POSTGRES_PASSWORD
-          POSTGRES_PASSWORD=$(openssl rand -hex 32)
-          echo "::add-mask::$POSTGRES_PASSWORD"
-          docker run -d --rm --name pf-pg -p 127.0.0.1::5432 -e POSTGRES_PASSWORD postgres:16-alpine
-          trap 'docker rm -f pf-pg pf-nats >/dev/null 2>&1 || true' EXIT
-          docker run -d --rm --name pf-nats -p 127.0.0.1::4222 nats:2.11-alpine -js -m 8222
-          timeout 90 bash -c 'until docker exec pf-pg pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done'
-          timeout 30 bash -c 'until docker exec pf-nats wget -qO- http://127.0.0.1:8222/healthz; do sleep 1; done'
-          export PROTOFLOW_TEST_POSTGRES_URL PROTOFLOW_TEST_NATS_URL
-          PROTOFLOW_TEST_POSTGRES_URL="postgres://postgres:$POSTGRES_PASSWORD@$(docker port pf-pg 5432/tcp)/postgres?sslmode=disable"
-          PROTOFLOW_TEST_NATS_URL="nats://$(docker port pf-nats 4222/tcp)"
-          mapfile -t packages < <(go list ./... | grep -v '/examples/')
-          go test -count=1 -race -timeout=4m -coverprofile=coverage.out -covermode=atomic "${packages[@]}"
+        run: scripts/test-brokers.sh -shuffle=on -coverprofile=coverage.out -covermode=atomic ./...
 
       - name: Upload coverage to Codecov
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: codecov/codecov-action@v5
         with:
           files: coverage.out
@@ -67,10 +64,13 @@ jobs:
       - name: Generate SBOM with Syft
         uses: anchore/sbom-action@v0
         with:
+          upload-artifact: false
+          upload-release-assets: false
           format: spdx-json
           output-file: sbom.spdx.json
 
       - name: Upload SBOM artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
           name: sbom

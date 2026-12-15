@@ -8,7 +8,7 @@
 
 **Write a typed Go handler for a message and choose how it travels.** Protoflow connects Protobuf and JSON handlers to [Watermill](https://watermill.io/) and manages the router, publishers and subscribers.
 
-[Quick start](#quick-start) · [Transports](#supported-transports) · [Middleware](#default-middleware-stack) · [Examples](#examples)
+[Quick start](#quick-start) · [HTTP to events](docs/http-to-events.md) · [Transports](#supported-transports) · [Middleware](#default-middleware-stack) · [Examples](#examples)
 
 ## Follow an order event
 
@@ -18,7 +18,7 @@
 | Process | Read the decoded message from `evt.Payload`. Use the event logger to record the order ID and OpenTelemetry to trace the call. |
 | Recover | Retry transient failures with exponential backoff. Route unprocessable protobuf messages to `orders.poison` for inspection. |
 
-Use [Hatch](https://github.com/DrBlury/hatch) to scaffold a service, or add Protoflow to an existing Go module below.
+[Hatch](https://github.com/DrBlury/hatch) can scaffold a service. [APIWeaver](https://github.com/DrBlury/apiweaver) supplies the HTTP request ID. Protoflow carries it to a worker through broker metadata. [Follow a request](docs/http-to-events.md) from `X-Request-ID` to a saved receipt.
 
 ## Quick Start
 
@@ -28,7 +28,16 @@ Run a complete round trip from a checkout with Go 1.26 or later. The [example](e
 go run ./examples/simple
 ```
 
-To add Protoflow to a service, run `go get github.com/drblury/protoflow`. The following example uses your generated `models.OrderCreated` type.
+Try the [loopback HTTP example](examples/http/main.go) with `go run ./examples/http`. Check the worker from another terminal.
+
+```sh
+curl -i http://127.0.0.1:8080/readyz
+curl -i -H 'Content-Type: application/json' -d '{"id":"A-1042"}' http://127.0.0.1:8080/orders
+```
+
+Look for `204` on the probe and `202` on the order. The worker logs the ID returned in `X-Request-ID`. Stop with Ctrl+C.
+
+To follow the current branch documentation, run `go get github.com/drblury/protoflow@main` and commit the resolved version in your application's module files. The example below uses your generated `models.OrderCreated` type.
 
 ```go
 // 1. Choose a built-in transport. No registration import is needed.
@@ -61,9 +70,21 @@ if err := protoflow.RegisterProtoHandler(svc, protoflow.ProtoHandlerRegistration
 return svc.Start(ctx)
 ```
 
-When publishing in the same process, run `Start` in a goroutine and select between `svc.Running()`, the result of `Start` and your context. The example shows how to avoid losing the first message and how to handle a failed startup.
+For a combined API and worker, start `svc.Start(ctx)` in a goroutine. Use `svc.WaitReady(startupCtx)` before publishing and `svc.Ready(ctx)` for a local readiness probe. [Lifecycle guidance](docs/configuration/README.md#service-lifecycle) covers startup failures and shutdown.
 
-Want to emit events? Need metadata handling? Check out the [Handlers Guide](docs/handlers/README.md).
+### Publish from a request
+
+```go
+ctx := protoflow.ContextWithCorrelationID(r.Context(), requestID)
+err := svc.PublishJSON(ctx, "orders.created", order, protoflow.NewMetadata("origin", "api"))
+if err != nil {
+    http.Error(w, "publish failed", http.StatusServiceUnavailable)
+    return
+}
+w.WriteHeader(http.StatusAccepted)
+```
+
+Use `RegisterJSONHandler` for this payload. A handler can read the ID from `evt.CorrelationID()` or `protoflow.CorrelationIDFromContext(ctx)`. Passing its context to `PublishProto` or `PublishData` carries the same ID into a protobuf message or CloudEvent. [Compare payload contracts](docs/http-to-events.md#choose-a-payload-contract).
 
 ## Supported Transports
 
@@ -88,64 +109,25 @@ CloudEvents use `<event-type>.dead` for dead letters. Forwarded events retain th
 
 See [configuration and delivery settings](docs/configuration/README.md) for retry limits, listener addresses, JetStream durability and custom middleware.
 
-## Logging
-
-`protoflow.ServiceLogger` unifies logging across the router, middleware, and transports. Wrap your favorite logger and pass it to `NewService`:
-
-- **`protoflow.NewSlogServiceLogger`**: Adapts `log/slog` (standard library).
-- **`protoflow.NewEntryServiceLogger`**: Adapts structured loggers (logrus, zerolog) via `EntryLoggerAdapter[T]`.
-
-```go
-svc := protoflow.NewService(cfg,
-    protoflow.NewEntryServiceLogger(myLogrusEntry),
-    ctx,
-    protoflow.ServiceDependencies{},
-)
-```
-
-## Error Handling
-
-Protoflow provides `TryNewService` for error-returning service creation:
-
-```go
-svc, err := protoflow.TryNewService(cfg, logger, ctx, deps)
-if err != nil {
-    // Handle protoflow.ConfigValidationError, etc.
-}
-```
-
-## Documentation
-
-- [**Handlers Guide**](docs/handlers/README.md): Typed handlers, metadata, and publishing.
-- [**Configuration Guide**](docs/configuration/README.md): Transports, middleware, and dependency injection.
-- [**Development Guide**](docs/development/README.md): Local development, testing, and Taskfile workflow.
-
 ## Examples
 
-Check out `examples/` for runnable code:
+| Run from the checkout | What to expect |
+| --- | --- |
+| `go run ./examples/simple` | A single delivery over an in-memory channel |
+| `go run ./examples/http` | A loopback order API and JSON worker |
+| `go run ./examples/sqlite` | Immediate and delayed jobs in an isolated temporary database |
+| `go run ./examples/hooks` | Lifecycle hooks with real handler names and retry counts |
+| `go run ./examples/dlq_metrics` | A local Prometheus endpoint showing successful poison forwards |
+| `go run ./examples/json` | A RabbitMQ worker using `RABBITMQ_URL` |
+| `go run ./examples/nats-cloudevents-delayed` | Scheduled CloudEvents on a JetStream server using `NATS_URL` |
+| `go run ./examples/full` | A Kafka service with custom middleware and a sample validator |
 
-- `simple`: Basic Protoflow usage with Go Channels.
-- `json`: Typed JSON handlers with metadata enrichment.
-- `proto`: Protobuf handlers with generated models.
-- `full`: Comprehensive example with custom middleware, validators, and outbox.
+## Developer guides
 
-Run them with: `go run ./examples/<name>`
-
-## Development Workflow
-
-We use `task` (Taskfile) to manage development:
-
-- `task lint`: Run golangci-lint
-- `task test`: Run full test suite
-
-See the [Development Guide](docs/development/README.md) for details.
-
-## Contributing
-
-1. Fork the repo and branch from `main`.
-2. Run `task lint` and `task test` before opening a PR.
-3. Add or update docs in `docs/` for new features.
-4. Keep commits focused with context in PR descriptions.
+- [Handlers](docs/handlers/README.md) covers JSON, protobuf, metadata, logging and error classification.
+- [Configuration](docs/configuration/README.md) describes transports, timeouts, retries and custom middleware.
+- [Development](docs/development/README.md) lists the Go and Task commands. The [broker suite](scripts/test-brokers.sh) runs with disposable PostgreSQL and NATS containers.
+- [Contributing](CONTRIBUTING.md) explains how to test a change, keep credentials out of logs and review delivery guarantees.
 
 ## License
 

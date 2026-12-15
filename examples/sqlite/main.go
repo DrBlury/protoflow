@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/ThreeDotsLabs/watermill/message"
@@ -15,27 +16,31 @@ import (
 // This example demonstrates the SQLite transport with features like:
 // - Persistent message queue stored in a local database
 // - Delayed message processing (schedule jobs for the future)
-// - Dead letter queue management
-// - Queue introspection (pending/DLQ counts)
 
 func main() {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	logger := protoflow.NewSlogServiceLogger(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 
-	// SQLite configuration - messages persist to a local file
+	// Keep this example isolated from any existing database in the checkout.
+	dir, err := os.MkdirTemp("", "protoflow-sqlite-")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
 	cfg := &protoflow.Config{
 		PubSubSystem: "sqlite",
-		SQLiteFile:   "example_queue.db", // File-based persistence
+		SQLiteFile:   filepath.Join(dir, "events.db"),
 		PoisonQueue:  "sqlite.poison",
 		// Note: For testing, use ":memory:" for an in-memory database
 	}
 
 	svc := protoflow.NewService(cfg, logger, ctx, protoflow.ServiceDependencies{})
+	defer svc.Stop()
 
 	// Register a handler for immediate jobs
-	err := protoflow.RegisterMessageHandler(svc, protoflow.MessageHandlerRegistration{
+	err = protoflow.RegisterMessageHandler(svc, protoflow.MessageHandlerRegistration{
 		Name:         "immediate-processor",
 		ConsumeQueue: "sqlite.jobs",
 		Handler:      createHandler(logger, "immediate"),
@@ -57,20 +62,9 @@ func main() {
 	// Publish some sample messages
 	go publishExampleMessages(ctx, svc, logger)
 
-	// Run for a bit to demonstrate features
-	go func() {
-		time.Sleep(10 * time.Second)
-		cancel()
-	}()
-
 	if err := svc.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Error("service stopped with error", err, nil)
 	}
-
-	// Clean up the database file
-	os.Remove("example_queue.db")
-	os.Remove("example_queue.db-wal")
-	os.Remove("example_queue.db-shm")
 
 	logger.Info("SQLite example completed", nil)
 }
@@ -87,7 +81,10 @@ func createHandler(logger protoflow.ServiceLogger, handlerType string) func(msg 
 }
 
 func publishExampleMessages(ctx context.Context, svc *protoflow.Service, logger protoflow.ServiceLogger) {
-	time.Sleep(500 * time.Millisecond) // Wait for router to start
+	if err := svc.WaitReady(ctx); err != nil {
+		slog.Error("worker startup failed", "error", err)
+		return
+	}
 
 	// 1. Publish immediate jobs
 	logger.Info("📤 Publishing immediate jobs...", nil)
@@ -119,6 +116,4 @@ func publishExampleMessages(ctx context.Context, svc *protoflow.Service, logger 
 
 	logger.Info("⏰ Immediate jobs will process now, scheduled jobs in ~3 seconds", nil)
 
-	// Wait and show that delayed jobs are processed later
-	time.Sleep(5 * time.Second)
 }

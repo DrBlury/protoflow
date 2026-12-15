@@ -24,6 +24,7 @@ func main() {
 	}
 
 	svc := protoflow.NewService(cfg, logger, ctx, protoflow.ServiceDependencies{})
+	defer svc.Stop()
 
 	err := protoflow.RegisterProtoHandler(svc, protoflow.ProtoHandlerRegistration[*models.OrderCreated]{
 		Name:             "proto-orders",

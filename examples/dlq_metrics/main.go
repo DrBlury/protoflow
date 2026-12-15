@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"os"
 	"time"
 
@@ -18,8 +17,7 @@ import (
 // This example demonstrates DLQ (Dead Letter Queue) metrics collection.
 // It shows how to:
 // - Track messages sent to the DLQ using protoflow.DLQMetrics
-// - Monitor DLQ depth per topic
-// - Track message replays and purges
+// - Count successful forwards per topic after exhausting retries
 // - Export metrics to Prometheus
 
 var (
@@ -27,31 +25,21 @@ var (
 	ErrProcessingFailed = errors.New("message processing failed")
 )
 
-// setupMetricsServer starts the Prometheus metrics HTTP server.
-func setupMetricsServer(logger protoflow.ServiceLogger) {
-	http.Handle("/metrics", promhttp.Handler())
-	logger.Info("📊 Prometheus metrics available at http://localhost:2112/metrics", nil)
-	if err := http.ListenAndServe(":2112", nil); err != nil {
-		logger.Error("metrics server error", err, nil)
-	}
-}
-
 // buildMiddlewares creates the middleware chain with DLQ tracking.
 func buildMiddlewares(dlqMetrics *protoflow.DLQMetrics) []protoflow.MiddlewareRegistration {
 	return []protoflow.MiddlewareRegistration{
 		protoflow.CorrelationIDMiddleware(),
-		dlqTrackingMiddleware(dlqMetrics),
+		protoflow.PoisonQueueWithMetrics(func(err error) bool { return errors.Is(err, ErrProcessingFailed) }, dlqMetrics),
 		protoflow.RetryMiddleware(protoflow.RetryMiddlewareConfig{
 			MaxRetries:      2,
 			InitialInterval: 100 * time.Millisecond,
 		}),
-		protoflow.PoisonQueueMiddleware(nil),
 		protoflow.RecovererMiddleware(),
 	}
 }
 
 func main() {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	logger := protoflow.NewSlogServiceLogger(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
@@ -61,14 +49,14 @@ func main() {
 		logger.Error("failed to register DLQ metrics", err, nil)
 	}
 
-	go setupMetricsServer(logger)
-
-	cfg := &protoflow.Config{PubSubSystem: "channel", PoisonQueue: "dlq.poison"}
+	cfg := &protoflow.Config{PubSubSystem: "channel", PoisonQueue: "dlq.poison", HTTPBindHost: "127.0.0.1"}
 	svc := protoflow.NewService(cfg, logger, ctx, protoflow.ServiceDependencies{
 		DisableDefaultMiddlewares: true,
 		Middlewares:               buildMiddlewares(dlqMetrics),
 	})
 
+	defer svc.Stop()
+	svc.RegisterHTTPHandler(2112, "/metrics", promhttp.Handler())
 	if err := protoflow.RegisterMessageHandler(svc, protoflow.MessageHandlerRegistration{
 		Name:         "flaky-processor",
 		ConsumeQueue: "dlq.incoming",
@@ -79,7 +67,6 @@ func main() {
 
 	go publishTestMessages(ctx, svc, logger)
 	go printMetricsPeriodically(ctx, dlqMetrics, logger)
-	go func() { time.Sleep(15 * time.Second); cancel() }()
 
 	if err := svc.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Error("service stopped with error", err, nil)
@@ -106,7 +93,10 @@ func createFlakyHandler(logger protoflow.ServiceLogger) func(msg *message.Messag
 }
 
 func publishTestMessages(ctx context.Context, svc *protoflow.Service, logger protoflow.ServiceLogger) {
-	time.Sleep(500 * time.Millisecond)
+	if err := svc.WaitReady(ctx); err != nil {
+		slog.Error("worker startup failed", "error", err)
+		return
+	}
 
 	logger.Info("📤 Publishing test messages (some will fail)...", nil)
 
@@ -121,8 +111,6 @@ func publishTestMessages(ctx context.Context, svc *protoflow.Service, logger pro
 		msg.Metadata = message.Metadata{
 			"event_source":         "dlq_metrics_example",
 			"event_message_schema": "dlq.TestMessageV1",
-			"protoflow_handler":    "flaky-processor",
-			"protoflow_topic":      "dlq.incoming",
 		}
 
 		// Make every 3rd message fail
@@ -167,28 +155,5 @@ func printSnapshot(metrics *protoflow.DLQMetrics, logger protoflow.ServiceLogger
 			"received": tm.MessagesReceived,
 			"replayed": tm.MessagesReplayed,
 		})
-	}
-}
-
-// dlqTrackingMiddleware creates middleware that tracks messages going to DLQ
-func dlqTrackingMiddleware(metrics *protoflow.DLQMetrics) protoflow.MiddlewareRegistration {
-	return protoflow.MiddlewareRegistration{
-		Name: "dlq_tracking",
-		Builder: func(s *protoflow.Service) (message.HandlerMiddleware, error) {
-			return func(h message.HandlerFunc) message.HandlerFunc {
-				return func(msg *message.Message) ([]*message.Message, error) {
-					msgs, err := h(msg)
-
-					// Track if message was sent to DLQ (poison queue middleware sets this)
-					if msg.Metadata.Get("protoflow_dlq_sent") == "true" {
-						topic := msg.Metadata.Get("protoflow_topic")
-						handler := msg.Metadata.Get("protoflow_handler")
-						metrics.RecordMessageToDLQ(topic, handler, 0, 0)
-					}
-
-					return msgs, err
-				}
-			}, nil
-		},
 	}
 }

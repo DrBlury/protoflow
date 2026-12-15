@@ -1,202 +1,61 @@
-# Development Guide
+# Development guide
 
-This guide covers local development setup, testing, and contributing to Protoflow.
+## First run
 
-## Prerequisites
+Use Go 1.26 with the patch toolchain specified in [go.mod](../../go.mod), a C compiler and CGO enabled. Run the first command from the repository root to verify delivery and shutdown without installing a broker.
 
-- **Go 1.23+**: Required for generics and standard library features
-- **Task**: Optional but recommended for running common commands
-
-Install Task:
-```bash
-# macOS
-brew install go-task
-
-# Linux
-sh -c "$(curl --location https://taskfile.dev/install.sh)" -- -d
-
-# Or see https://taskfile.dev/installation/
+```sh
+go run ./examples/simple
+go test -race -count=1 ./examples/http .
+go vet ./...
+go mod tidy -diff
+go build ./...
 ```
 
-## Taskfile Commands
+The standalone example prints `Receipt created for order-1042`. The HTTP test sends a real loopback request and checks the worker's request ID. For an interactive run, follow [HTTP requests to events](../http-to-events.md).
 
-| Command | Description |
-|:--------|:------------|
-| `task lint` | Run golangci-lint |
-| `task test` | Run full test suite |
-| `task examples:simple` | Run the simple example |
-| `task examples:json` | Run the JSON example |
-| `task examples:proto` | Run the proto example |
-| `task examples:full` | Run the full example |
+For local linting, use the same release as the [CI action](../../.github/actions/run-golangci-lint/action.yml). Put the Go binary directory on your `PATH`.
 
-Run `task --list` to see all available commands.
-
-## Running Tests
-
-### Full Test Suite
-
-```bash
-task test
-# OR
-go test ./...
+```sh
+go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.3
+golangci-lint run --timeout=6m ./...
 ```
 
-### Specific Package
+## Reproduce a failure
 
-```bash
-go test ./internal/runtime/...
-go test ./internal/runtime/transport/...
-go test ./internal/runtime/handlers/...
+| Goal | Command |
+| --- | --- |
+| Full local suite with the race detector | `go test -count=1 -shuffle=on -race -timeout=4m ./...` |
+| Repeat handler and middleware tests | `go test -race -count=10 ./internal/runtime ./internal/runtime/handlers` |
+| Try a known shuffle order | `go test -race -shuffle=12345 -count=1 ./internal/runtime` |
+| Inspect local coverage | `go test -coverprofile=coverage.out -covermode=atomic ./... && go tool cover -func=coverage.out` |
+| Check built-in transports | `go test -race ./transport/...` |
+
+If `go test` reports a shuffle seed, use it in place of `12345`. A passing package rerun helps narrow down the cause. Repeat the full failing command after the fix.
+
+## Exercise PostgreSQL, NATS and JetStream
+
+With Bash, OpenSSL and a local Docker daemon available, run the same [fixture script](../../scripts/test-brokers.sh) as CI. It uses random PostgreSQL credentials, ephemeral loopback ports, temporary storage and per-run container IDs. Cleanup targets only the containers it created.
+
+```sh
+scripts/test-brokers.sh
+scripts/test-brokers.sh -count=3 -run 'TestNATSBrokers|TestRequestToEventWorkflow|TestCloudEventForwarding|TestPoisonForwarding' . ./internal/runtime
 ```
 
-### With Coverage
+Docker fetches missing `postgres:16-alpine` and `nats:2.11-alpine` images by default. Set `PROTOFLOW_TEST_PULL=never` to use cached images exclusively. The script accepts extra `go test` arguments. Include the package paths when passing flags.
 
-```bash
-go test ./... -coverprofile=coverage.out
-go tool cover -html=coverage.out
-```
+If you already operate disposable fixtures, set `PROTOFLOW_TEST_POSTGRES_URL` and `PROTOFLOW_TEST_NATS_URL` in the environment and run `go test -race ./...` directly. PostgreSQL tests create queue tables. JetStream tests create and remove a uniquely named stream. The ordinary local suite skips these integrations when their corresponding environment variables are absent. A local pass alone leaves those real brokers unverified.
 
-### Coverage Excluding Examples
+## Optional Task shortcuts
 
-```bash
-go test $(go list ./... | grep -v '/examples/') -coverprofile=coverage.out -covermode=atomic
-```
+Install [Task](https://taskfile.dev/installation/) and run `task --list` for the full [Taskfile](../../taskfile.yml).
 
-## Project Structure
+| Command | Runs |
+| --- | --- |
+| `task lint` | Module consistency, vet and golangci-lint |
+| `task test` | The shuffled race suite |
+| `task test:brokers` | The race suite with isolated PostgreSQL and NATS fixtures |
+| `task examples:simple` | One in-memory delivery |
+| `task examples:http` | A loopback HTTP server and JSON worker |
 
-```
-protoflow/
-├── libapi.go              # Public API exports
-├── doc.go                 # Package documentation
-├── docs/                  # Documentation
-│   ├── configuration/
-│   ├── development/
-│   └── handlers/
-├── examples/              # Runnable examples
-│   ├── simple/
-│   ├── json/
-│   ├── proto/
-│   └── full/
-└── internal/runtime/      # Implementation
-    ├── config/            # Configuration
-    ├── errors/            # Sentinel errors
-    ├── handlers/          # Handler implementations
-    ├── ids/               # ULID generation
-    ├── jsoncodec/         # JSON encoding
-    ├── logging/           # Logger abstractions
-    ├── metadata/          # Metadata handling
-    └── transport/         # Transport implementations
-```
-
-## Local Broker Setup
-
-### Go Channels (No Setup)
-
-```go
-cfg := &protoflow.Config{
-    PubSubSystem: "channel",
-}
-```
-
-### Kafka (Docker)
-
-```bash
-docker run -d --name kafka \
-  -p 9092:9092 \
-  -e KAFKA_BROKER_ID=1 \
-  -e KAFKA_ZOOKEEPER_CONNECT=zookeeper:2181 \
-  -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092 \
-  confluentinc/cp-kafka:latest
-```
-
-### RabbitMQ (Docker)
-
-```bash
-docker run -d --name rabbitmq \
-  -p 5672:5672 \
-  -p 15672:15672 \
-  rabbitmq:3-management
-```
-
-### AWS LocalStack
-
-```bash
-docker run -d --name localstack \
-  -p 4566:4566 \
-  -e SERVICES=sns,sqs \
-  localstack/localstack
-```
-
-Then configure:
-```go
-cfg := &protoflow.Config{
-    PubSubSystem: "aws",
-    AWSRegion:    "us-east-1",
-    AWSEndpoint:  "http://localhost:4566",
-    AWSAccountID: "000000000000",
-}
-```
-
-### NATS (Docker)
-
-```bash
-docker run -d --name nats \
-  -p 4222:4222 \
-  nats:latest
-```
-
-## Code Style
-
-- Run `task lint` (or `golangci-lint run`) before committing
-- Follow standard Go conventions
-- Keep functions focused and testable
-- Add tests for new functionality
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch from `main`
-3. Make your changes
-4. Run `task lint` and `task test`
-5. Submit a pull request
-
-### Good First Issues
-
-- Add tests for uncovered code paths
-- Improve documentation
-- Add transport-specific integration tests
-- Enhance examples
-
-## Debugging Tips
-
-### Enable Debug Logging
-
-```go
-handler := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
-    Level: slog.LevelDebug,
-})
-logger := protoflow.NewSlogServiceLogger(slog.New(handler))
-```
-
-### Inspect Handler Stats
-
-Enable WebUI to see handler statistics:
-
-```go
-cfg := &protoflow.Config{
-    WebUIEnabled:            true,
-    WebUIPort:               8081,
-    WebUICORSAllowedOrigins: []string{"*"},
-}
-```
-
-Then access: `http://localhost:8081/api/handlers`
-
-### Trace Message Flow
-
-The correlation ID middleware automatically adds tracing:
-
-```go
-// Access in handlers
-correlationID := evt.CorrelationID()
-```
+Read [CONTRIBUTING.md](../../CONTRIBUTING.md) for the review checklist and [configuration](../configuration/README.md) for transport settings.

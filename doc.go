@@ -1,45 +1,27 @@
-// Package protoflow is a small layer on top of Watermill that wires routers,
-// publishers, subscribers, and middleware for protobuf- or JSON-driven services.
-// It reads the target transport (Kafka, RabbitMQ, AWS SNS/SQS, NATS, HTTP, I/O,
-// SQLite, PostgreSQL, or Go Channels) from Config, bootstraps the Watermill router, and
-// registers the default middleware chain for correlation IDs, logging, validation,
-// outbox persistence, tracing, retries, and poison queue forwarding.
+// Package protoflow connects typed JSON, protobuf and CloudEvents handlers to
+// Watermill. Importing the package registers the built-in transports.
 //
-// Service hosts the router and exposes typed helpers: RegisterProtoHandler and
-// RegisterJSONHandler take care of marshaling, metadata cloning, and optional
-// protobuf validation, while Service.PublishProto lets HTTP/RPC handlers emit
-// events without touching low-level Watermill APIs. A minimal setup therefore involves
-// filling Config, creating a Service, registering handlers, and calling Start;
-// see README.md for a copy/paste quick start snippet.
+// # Service lifecycle
 //
-// # Transports
+// Create a service with TryNewService. Register all handlers before calling
+// Service.Start. For an HTTP API that also publishes events, start the worker
+// in another goroutine and call Service.WaitReady with a deadline. Use
+// Service.Ready for a local readiness probe. Request shutdown with Service.Stop
+// or cancel the parent context, then collect the result of Service.Start.
 //
-// Protoflow supports 9 message transports out of the box:
-//   - channel: In-memory Go channels for testing
-//   - kafka: High-throughput streaming with consumer groups
-//   - rabbitmq: AMQP-based durable queues
-//   - aws: AWS SNS/SQS with LocalStack support
-//   - nats: High-performance messaging
-//   - http: Request/response messaging
-//   - io: File-based persistence
-//   - sqlite: Embedded persistent queue with delayed messages and DLQ management
-//   - postgres: Production-ready PostgreSQL queue with SKIP LOCKED and DLQ
+// # Request correlation
 //
-// # Middleware
+// Call ContextWithCorrelationID to carry an HTTP request ID into PublishJSON,
+// PublishProto, PublishData or Publish. The default middleware restores the ID
+// from broker metadata and exposes it through CorrelationIDFromContext. An
+// explicit message ID in MetadataKeyCorrelationID takes precedence over an
+// inherited correlation ID.
 //
-// The default middleware chain includes correlation ID injection, structured logging,
-// protobuf validation, outbox persistence, OpenTelemetry tracing, Prometheus metrics,
-// retry with exponential backoff, poison queue forwarding, and panic recovery.
-// Custom middleware can be added via ServiceDependencies.Middlewares.
+// # Delivery
 //
-// # Job Hooks
-//
-// JobHooksMiddleware provides OnJobStart, OnJobDone, and OnJobError callbacks for
-// custom logging, metrics collection, and alerting around handler execution.
-//
-// When you need more control, ServiceDependencies exposes well-scoped hooks:
-// bring your own OutboxStore, ProtoValidator, middleware registrations, or even
-// an entire TransportFactory to plug in custom brokers. The README organises
-// these knobs by topic so you can dive into the exact setting you want to
-// adjust without rereading the whole guide.
+// Return output messages from a typed handler or use a publisher directly.
+// Handlers should tolerate redelivery. The default middleware retries transient
+// errors. Configure a poison queue for invalid typed messages. A forwarded
+// poison message carries its source UUID in MetadataKeyOriginalUUID. CloudEvents
+// use the event type plus the .dead suffix for dead letters.
 package protoflow

@@ -14,9 +14,11 @@ import (
 )
 
 func main() {
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	logger := newExampleLogger()
 	svc := protoflow.NewService(buildConfig(), logger, ctx, buildDependencies())
+	defer svc.Stop()
 
 	registerHandlers(svc)
 	startSamplePublisher(ctx, svc)
@@ -108,6 +110,9 @@ func registerHandlers(svc *protoflow.Service) {
 
 func startSamplePublisher(ctx context.Context, svc *protoflow.Service) {
 	go func() {
+		if err := svc.WaitReady(ctx); err != nil {
+			return
+		}
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -117,7 +122,10 @@ func startSamplePublisher(ctx context.Context, svc *protoflow.Service) {
 			case <-ticker.C:
 				metadata := protoflow.Metadata{"event_source": "full-example"}
 				evt := &models.OrderCreated{OrderId: protoflow.CreateULID(), Customer: "demo"}
-				_ = svc.PublishProto(context.Background(), "orders.created", evt, metadata)
+				if err := svc.PublishProto(ctx, "orders.created", evt, metadata); err != nil {
+					svc.Logger.Error("order publish failed", err, nil)
+					return
+				}
 			}
 		}
 	}()

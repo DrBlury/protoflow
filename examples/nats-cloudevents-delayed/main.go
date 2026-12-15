@@ -52,6 +52,7 @@ func main() {
 	}
 
 	svc := protoflow.NewService(cfg, logger, ctx, protoflow.ServiceDependencies{})
+	defer svc.Stop()
 
 	// Register CloudEvents handlers
 	registerHandlers(svc, logger)
@@ -86,11 +87,8 @@ func registerOrderCreatedHandler(svc *protoflow.Service, logger protoflow.Servic
 
 		// Parse the order data
 		var order OrderData
-		if data, ok := evt.Data.(map[string]any); ok {
-			order.OrderID, _ = data["order_id"].(string)
-			order.CustomerID, _ = data["customer_id"].(string)
-			order.Amount, _ = data["amount"].(float64)
-			order.Currency, _ = data["currency"].(string)
+		if err := evt.UnmarshalData(&order); err != nil || order.OrderID == "" {
+			return protoflow.ErrUnprocessable
 		}
 
 		logger.Info("Order details", protoflow.LogFields{
@@ -114,7 +112,7 @@ func registerOrderCreatedHandler(svc *protoflow.Service, logger protoflow.Servic
 		protoflow.CopyTracingContext(evt, &paymentEvt)
 
 		if err := svc.PublishEvent(ctx, paymentEvt); err != nil {
-			logger.Error("Failed to publish payment event", err, nil)
+			return fmt.Errorf("publish payment event: %w", err)
 		}
 
 		return nil // Acknowledge
@@ -187,8 +185,10 @@ func registerProblematicHandler(svc *protoflow.Service, logger protoflow.Service
 }
 
 func publishExampleEvents(ctx context.Context, svc *protoflow.Service, logger protoflow.ServiceLogger) {
-	// Wait for the service to start
-	time.Sleep(2 * time.Second)
+	if err := svc.WaitReady(ctx); err != nil {
+		logger.Error("worker startup failed", err, nil)
+		return
+	}
 
 	logger.Info("Publishing example CloudEvents...", nil)
 
@@ -223,7 +223,11 @@ func publishExampleEvents(ctx context.Context, svc *protoflow.Service, logger pr
 		})
 	}
 
-	// 3. Publish a problematic event that will end up in DLQ
+	publishFailureExample(ctx, svc, logger)
+}
+
+func publishFailureExample(ctx context.Context, svc *protoflow.Service, logger protoflow.ServiceLogger) {
+	// Publish a problematic event that will end up in the DLQ.
 	problemEvt := protoflow.NewCloudEvent("order.problematic", "api-gateway", map[string]any{
 		"order_id": "ORD-BAD",
 		"error":    "This order has invalid data",
@@ -238,7 +242,7 @@ func publishExampleEvents(ctx context.Context, svc *protoflow.Service, logger pr
 		})
 	}
 
-	// 4. Use the convenience PublishData API
+	// Use the convenience PublishData API.
 	if err := svc.PublishData(ctx, "order.updated", "order-service", map[string]any{
 		"order_id": "ORD-001",
 		"status":   "processing",

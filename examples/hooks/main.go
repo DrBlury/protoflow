@@ -22,7 +22,7 @@ var (
 )
 
 func main() {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	logger := protoflow.NewSlogServiceLogger(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
@@ -39,11 +39,12 @@ func main() {
 	middlewares := []protoflow.MiddlewareRegistration{
 		protoflow.CorrelationIDMiddleware(),
 		protoflow.LogMessagesMiddleware(nil),
-		protoflow.JobHooksMiddleware(customHooks), // Add our custom hooks
+		protoflow.PoisonQueueMiddleware(func(err error) bool { return errors.Is(err, ErrSimulatedFailure) }),
 		protoflow.RetryMiddleware(protoflow.RetryMiddlewareConfig{
 			MaxRetries:      2,
 			InitialInterval: 100 * time.Millisecond,
 		}),
+		protoflow.JobHooksMiddleware(customHooks), // Observe each retry attempt.
 		protoflow.RecovererMiddleware(),
 	}
 
@@ -51,6 +52,7 @@ func main() {
 		DisableDefaultMiddlewares: true,
 		Middlewares:               middlewares,
 	})
+	defer svc.Stop()
 
 	// Register a handler that processes jobs
 	err := protoflow.RegisterMessageHandler(svc, protoflow.MessageHandlerRegistration{
@@ -65,12 +67,6 @@ func main() {
 
 	// Start a goroutine to publish sample messages
 	go publishSampleJobs(ctx, svc)
-
-	// Run until we've processed a few messages
-	go func() {
-		time.Sleep(5 * time.Second)
-		cancel()
-	}()
 
 	if err := svc.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Error("service stopped with error", err, nil)
@@ -162,7 +158,10 @@ func createJobHandler(logger protoflow.ServiceLogger) func(msg *message.Message)
 }
 
 func publishSampleJobs(ctx context.Context, svc *protoflow.Service) {
-	time.Sleep(500 * time.Millisecond) // Wait for router to start
+	if err := svc.WaitReady(ctx); err != nil {
+		slog.Error("worker startup failed", "error", err)
+		return
+	}
 
 	for i := 0; i < 5; i++ {
 		select {
@@ -175,8 +174,6 @@ func publishSampleJobs(ctx context.Context, svc *protoflow.Service) {
 		msg.Metadata = message.Metadata{
 			"event_source":         "hooks_example",
 			"event_message_schema": "hooks.JobV1",
-			"protoflow_handler":    "job-processor",
-			"protoflow_topic":      "hooks.jobs",
 		}
 
 		// Make every 3rd message fail
