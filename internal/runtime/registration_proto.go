@@ -46,7 +46,10 @@ func registerProtoHandler[T proto.Message](svc *Service, cfg handlerpkg.ProtoHan
 		PublishQueue:       cfg.PublishQueue,
 		Handler:            wrapped,
 		consumeMessageType: prototype,
-		routes:             routes,
+		checkInput: func(data []byte) error {
+			return handlerpkg.DecodeProtoJSON(data, prototype.ProtoReflect().New().Interface())
+		},
+		routes: routes,
 	}); err != nil {
 		return err
 	}

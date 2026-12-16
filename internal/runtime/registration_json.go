@@ -24,7 +24,12 @@ func registerJSONHandler[T any, O any](svc *Service, cfg handlerpkg.JSONHandlerR
 		return err
 	}
 
+	check, err := handlerpkg.JSONInputCheck[T]()
+	if err != nil {
+		return err
+	}
 	return svc.registerHandler(handlerRegistration{
+		checkInput:          check,
 		Name:                cfg.Name,
 		ConsumeQueue:        cfg.ConsumeQueue,
 		PublishQueue:        cfg.PublishQueue,

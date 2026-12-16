@@ -52,6 +52,30 @@ Pass `r.Context()` after the APIWeaver request middleware has run. The plain Go 
 
 A typed JSON or protobuf consumer can read `evt.CorrelationID()`. In any handler, `protoflow.CorrelationIDFromContext(ctx)` returns the ID installed by the default middleware. A Hatch receipt can save it as `correlation_id`. Use the same handler context for the next `PublishJSON`, `PublishProto` or `PublishData` call. CloudEvents consumers can also read `protoflow.GetCorrelationID(evt)`.
 
+## Check a local consumer before publishing
+
+An API accepts an integer. A worker expects a signed 32-bit value. The number `2147483648` passes a plain integer check and then fails in the worker. Put the range in the HTTP contract. When the API and worker share a Protoflow service, check the message against the registered Go input too.
+
+```go
+ctx := protoflow.ContextWithCorrelationID(r.Context(), requestID)
+err := svc.PublishCheckedJSON(ctx, "scans.drop", scan, nil)
+var invalid *protoflow.DecodeError
+switch {
+case errors.As(err, &invalid):
+    http.Error(w, "request does not match the event type", http.StatusBadRequest)
+case err != nil:
+    http.Error(w, "publish failed", http.StatusServiceUnavailable)
+default:
+    w.WriteHeader(http.StatusAccepted)
+}
+```
+
+Register consumers before publishing. The method checks the bytes it will send against **every local JSON and Protobuf input on that topic**, including each input to a multi-topic handler. It uses the same decoders as delivery. A mismatch returns `*protoflow.DecodeError` before contacting the transport. Keep the underlying decoder error private because it may contain input values. [Publication tests](../internal/runtime/publish_checked_test.go) cover shared topics, incompatible types and correlation IDs.
+
+This costs an extra decode per local typed consumer. Use side-effect-free codecs. No business handler, middleware or application validator runs in the check. A successful publish still needs a receipt for business confirmation. Raw and CloudEvents handlers, remote consumers and later topics in a chain are outside this check. On a topic without a local JSON or Protobuf consumer, publication works like `PublishJSON`.
+
+To add this option to a small Go interface, accept `protoflow.CheckedJSONProducer`. Existing `JSONProducer` implementations keep their current behavior. Use `PublishProto` for a Go Protobuf message that needs ProtoJSON encoding.
+
 ## Choose a payload contract
 
 | Sender | Consumer | Wire representation |

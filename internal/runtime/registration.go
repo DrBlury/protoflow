@@ -19,6 +19,7 @@ type handlerRegistration struct {
 	Publisher           message.Publisher
 	Handler             message.HandlerFunc
 	consumeMessageType  proto.Message
+	checkInput          func([]byte) error
 	skipProtoValidation bool
 	routes              *Routes
 	cloud               *CloudEventsHandlerRegistration
@@ -138,6 +139,12 @@ func (s *Service) addHandler(cfg handlerRegistration) error {
 		}
 	}
 	s.registerHandlerSchema(cfg)
+	if cfg.checkInput != nil {
+		if s.inputChecks == nil {
+			s.inputChecks = make(map[string][]func([]byte) error)
+		}
+		s.inputChecks[cfg.ConsumeQueue] = append(s.inputChecks[cfg.ConsumeQueue], cfg.checkInput)
+	}
 	s.handlers = append(s.handlers, info)
 
 	cfg.Handler = wrapHandlerWithStats(cfg.Handler, stats, s.getErrorClassifier())

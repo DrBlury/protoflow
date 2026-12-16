@@ -87,8 +87,10 @@ func checkWorkflow(t *testing.T, cfg *protoflow.Config) {
 
 	request := protoflow.ContextWithCorrelationID(ctx, "request-24")
 	headers := protoflow.NewMetadata("origin", "api", "local", "only-at-ingress")
-	var publisher protoflow.JSONProducer = svc
-	require.NoError(t, publisher.PublishJSON(request, prefix+".new", order{"A-93"}, headers))
+	var publisher protoflow.CheckedJSONProducer = svc
+	require.ErrorIs(t, publisher.PublishCheckedJSON(request, prefix+".ready", 42, headers), protoflow.ErrUnprocessable)
+	require.ErrorIs(t, publisher.PublishCheckedJSON(request, prefix+".new", "wrong shape", headers), protoflow.ErrUnprocessable)
+	require.NoError(t, publisher.PublishCheckedJSON(request, prefix+".new", order{"A-93"}, headers))
 	require.Len(t, headers, 2)
 	for _, want := range []observation{
 		{"json", "A-93", "request-24", "request-24", "api", "only-at-ingress"},

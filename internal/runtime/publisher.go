@@ -1,8 +1,10 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/ThreeDotsLabs/watermill/message"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -79,6 +81,40 @@ func (s *Service) PublishProto(ctx context.Context, topic string, event proto.Me
 // JSONProducer emits plain JSON payloads without a CloudEvents envelope.
 type JSONProducer interface {
 	PublishJSON(ctx context.Context, topic string, value any, metadata metadatapkg.Metadata) error
+}
+
+// CheckedJSONProducer offers opt-in, local type checking at the point of
+// publication without adding a method to existing JSONProducer implementations.
+type CheckedJSONProducer interface {
+	PublishCheckedJSON(ctx context.Context, topic string, value any, metadata metadatapkg.Metadata) error
+}
+
+// PublishCheckedJSON checks the exact bytes about to be published against
+// every JSON and Protobuf input registered here for topic. A DecodeError stops
+// the publish before transport I/O. It does not invoke handlers, middleware or
+// business validators. Use side-effect-free JSON codecs.
+// Topics without a local typed input publish normally. Register before use.
+func (s *Service) PublishCheckedJSON(ctx context.Context, topic string, value any, metadata metadatapkg.Metadata) error {
+	if err := s.publishError(ctx, topic); err != nil {
+		return err
+	}
+	msg, err := handlerpkg.NewMessageFromJSON(value, metadata)
+	if err != nil {
+		return err
+	}
+	s.handlersMu.RLock()
+	checks := slices.Clone(s.inputChecks[topic])
+	s.handlersMu.RUnlock()
+	for _, check := range checks {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Isolate custom unmarshallers from one another and the actual message.
+		if err := check(bytes.Clone(msg.Payload)); err != nil {
+			return err
+		}
+	}
+	return s.Publish(ctx, topic, msg)
 }
 
 // PublishJSON sends a JSON message for RegisterJSONHandler. A correlation ID

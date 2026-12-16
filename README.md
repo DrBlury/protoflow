@@ -101,6 +101,8 @@ if err != nil {
 w.WriteHeader(http.StatusAccepted)
 ```
 
+If the API and worker share a service, [`svc.PublishCheckedJSON`](docs/http-to-events.md#check-a-local-consumer-before-publishing) can catch a type mismatch before enqueueing. For example, an HTTP integer can be too large for a Protobuf `int32` field.
+
 Use `RegisterJSONHandler` for this payload. A handler can read the ID from `evt.CorrelationID()` or `protoflow.CorrelationIDFromContext(ctx)`. Passing its context to `PublishProto` or `PublishData` carries the same ID into a protobuf message or CloudEvent. [Compare payload contracts](docs/http-to-events.md#choose-a-payload-contract).
 
 In a generated service with operations enabled, use the HTTP explorer’s **Copy trace command** to look up that submission in the terminal. The [HTTP guide](docs/http-to-events.md) follows the ID to a consumer and a stored receipt.

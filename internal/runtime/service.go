@@ -74,8 +74,11 @@ type Service struct {
 	subscriptions  []*subscription
 	subscriptionWG sync.WaitGroup
 
-	handlers   []*HandlerInfo
-	handlersMu sync.RWMutex
+	handlers []*HandlerInfo
+	// Typed inputs by physical topic, protected by handlersMu. The decoders
+	// are immutable after registration and run without the registry lock.
+	inputChecks map[string][]func([]byte) error
+	handlersMu  sync.RWMutex
 
 	httpServers                     map[int]*http.ServeMux
 	runningServers                  []*http.Server
@@ -313,9 +316,7 @@ func (s *Service) getResourceTracker() *resourceTracker {
 	return s.resourceTracker
 }
 
-// Publish sends a raw Watermill message to the specified topic.
-// Use PublishProto for type-safe proto message publishing.
-func (s *Service) Publish(ctx context.Context, topic string, msgs ...*message.Message) error {
+func (s *Service) publishError(ctx context.Context, topic string) error {
 	if s == nil {
 		return errspkg.ErrServiceRequired
 	}
@@ -329,9 +330,14 @@ func (s *Service) Publish(ctx context.Context, topic string, msgs ...*message.Me
 		return ctx.Err()
 	}
 	s.lifecycleMu.Lock()
-	err := s.stoppedError()
-	s.lifecycleMu.Unlock()
-	if err != nil {
+	defer s.lifecycleMu.Unlock()
+	return s.stoppedError()
+}
+
+// Publish sends a raw Watermill message to the specified topic.
+// Use PublishProto for type-safe proto message publishing.
+func (s *Service) Publish(ctx context.Context, topic string, msgs ...*message.Message) error {
+	if err := s.publishError(ctx, topic); err != nil {
 		return err
 	}
 	for _, msg := range msgs {

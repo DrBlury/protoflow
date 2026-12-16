@@ -42,8 +42,9 @@ type (
 	MiddlewareRegistration = runtimepkg.MiddlewareRegistration
 	RetryMiddlewareConfig  = runtimepkg.RetryMiddlewareConfig
 
-	Producer     = runtimepkg.Producer
-	JSONProducer = runtimepkg.JSONProducer
+	Producer            = runtimepkg.Producer
+	JSONProducer        = runtimepkg.JSONProducer
+	CheckedJSONProducer = runtimepkg.CheckedJSONProducer
 
 	Metadata = metadatapkg.Metadata
 

@@ -52,8 +52,8 @@ func BuildJSONHandler[T any, O any](handler JSONMessageHandler[T, O], logger log
 	return func(msg *message.Message) ([]*message.Message, error) {
 		typed := prototypeFactory()
 
-		if err := jsoncodec.Unmarshal(msg.Payload, typed); err != nil {
-			return nil, &errspkg.DecodeError{Format: "JSON", Err: err}
+		if err := decodeJSON(msg.Payload, typed); err != nil {
+			return nil, err
 		}
 
 		ctx := JSONMessageContext[T]{
@@ -71,6 +71,23 @@ func BuildJSONHandler[T any, O any](handler JSONMessageHandler[T, O], logger log
 
 		return convertJSONOutputs(outgoing, ctx.Metadata)
 	}, nil
+}
+
+func decodeJSON(data []byte, target any) error {
+	if err := jsoncodec.Unmarshal(data, target); err != nil {
+		return &errspkg.DecodeError{Format: "JSON", Err: err}
+	}
+	return nil
+}
+
+// JSONInputCheck decodes into a new instance of the handler's input without
+// invoking the handler. Keep the decoding path identical to BuildJSONHandler.
+func JSONInputCheck[T any]() (func([]byte) error, error) {
+	makeInput, err := jsonPrototypeFactory[T]()
+	if err != nil {
+		return nil, err
+	}
+	return func(data []byte) error { return decodeJSON(data, makeInput()) }, nil
 }
 
 func jsonPrototypeFactory[T any]() (func() T, error) {

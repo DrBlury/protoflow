@@ -28,6 +28,8 @@ The [development guide](docs/development/README.md) covers the linter version, o
 | Durable admission and delivery | [Command journal](docs/command-journal.md) and [public tests](journal) | Duplicate and conflicting keys, a rollback, restart after a lost delivery and unchanged typed JSON on both databases |
 | A cross-project workflow | [HTTP example](examples/http) and [workflow test](workflow_test.go) | Follow the HTTP request ID through the final consumer on a durable queue |
 
+When changing JSON or ProtoJSON decoding, run both delivery and [checked publication tests](internal/runtime/publish_checked_test.go). A malformed local request must reach neither the broker nor the handler. Keep the encoded bytes, caller metadata and correlation ID identical on success. Exercise both branches of a multi-topic registration and a topic without a local consumer.
+
 Keep existing interfaces implementable by downstream applications. A separate narrow interface such as `JSONProducer` lets existing `Producer` implementations keep compiling. Avoid introducing a framework dependency into the core library for convenience in a single example.
 
 ## Review a delivery change

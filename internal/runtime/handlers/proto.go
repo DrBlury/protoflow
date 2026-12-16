@@ -75,6 +75,14 @@ type ProtoMessageHandler[T proto.Message] func(ctx context.Context, event ProtoM
 // ProtoMessageFactory converts proto payloads into Watermill messages.
 type ProtoMessageFactory func(proto.Message, metadatapkg.Metadata) (*message.Message, error)
 
+// DecodeProtoJSON applies the same wire format at publication and delivery.
+func DecodeProtoJSON(data []byte, target proto.Message) error {
+	if err := protojson.Unmarshal(data, target); err != nil {
+		return &errspkg.DecodeError{Format: "protobuf", Err: err}
+	}
+	return nil
+}
+
 // BuildProtoHandler converts the typed handler into a Watermill handler using the provided factory.
 func BuildProtoHandler[T proto.Message](prototype T, handler ProtoMessageHandler[T], validate func(proto.Message) error, factory ProtoMessageFactory, logger loggingpkg.ServiceLogger) (message.HandlerFunc, error) {
 	if handler == nil {
@@ -93,8 +101,8 @@ func BuildProtoHandler[T proto.Message](prototype T, handler ProtoMessageHandler
 			return nil, err
 		}
 
-		if err := protojson.Unmarshal(msg.Payload, typed); err != nil {
-			return nil, &errspkg.DecodeError{Format: "protobuf", Err: err}
+		if err := DecodeProtoJSON(msg.Payload, typed); err != nil {
+			return nil, err
 		}
 
 		ctx := ProtoMessageContext[T]{
