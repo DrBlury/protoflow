@@ -62,12 +62,24 @@ type executor struct{ SQL }
 
 // Inbox records committed deliveries and HTTP submissions. A row is invisible
 // until the handler, its SQL effects and all outgoing messages commit together.
-type Inbox struct{ queue *Transport }
+type Inbox struct {
+	queue  *Transport
+	limits TransactionTimeouts
+}
 
 // OpenInbox initializes an inbox in the same schema and database as the queue.
 // The queue is the transactional outbox. Its normal pollers deliver committed
 // rows, so no dual write or second forwarding daemon is needed.
 func (t *Transport) OpenInbox(ctx context.Context) (*Inbox, error) {
+	return t.OpenInboxWithTimeouts(ctx, TransactionTimeouts{})
+}
+
+// OpenInboxWithTimeouts sets server-side bounds for every request,
+// delivery and explicit transaction begun by the returned inbox.
+func (t *Transport) OpenInboxWithTimeouts(ctx context.Context, limits TransactionTimeouts) (*Inbox, error) {
+	if err := limits.Validate(); err != nil {
+		return nil, err
+	}
 	if t.config.MaxOpenConns < 3 {
 		return nil, errors.New("postgres: transactional work requires at least three open connections")
 	}
@@ -83,7 +95,7 @@ func (t *Transport) OpenInbox(ctx context.Context) (*Inbox, error) {
 	if err := t.install(ctx, ddl); err != nil {
 		return nil, fmt.Errorf("postgres: initialize inbox: %w", err)
 	}
-	return &Inbox{queue: t}, nil
+	return &Inbox{queue: t, limits: limits}, nil
 }
 
 // Serialize concurrent first starts. IF NOT EXISTS alone can race during
@@ -159,7 +171,7 @@ func (i *Inbox) Transact(ctx context.Context, fn func(context.Context) error) er
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	tx, err := BeginWrite(ctx, i.queue.db, sql.LevelReadCommitted)
+	tx, err := i.limits.BeginWrite(ctx, i.queue.db, sql.LevelReadCommitted)
 	if err != nil {
 		return err
 	}

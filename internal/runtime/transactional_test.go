@@ -200,6 +200,12 @@ func TestPostgresWorkerDeath(t *testing.T) {
 	}
 }
 
+func TestTimeoutsRequireInbox(t *testing.T) {
+	cfg := &conf.Config{PubSubSystem: "channel", PostgresTimeouts: postgres.TransactionTimeouts{Statement: time.Second}}
+	_, err := TryNewService(cfg, newTestLogger(), t.Context(), ServiceDependencies{})
+	require.ErrorContains(t, err, "PostgresTimeouts")
+}
+
 func TestTransactionalRequirements(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()

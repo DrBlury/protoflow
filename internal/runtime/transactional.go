@@ -15,6 +15,9 @@ import (
 // with an external outbox or a poison publisher would reopen the dual write.
 func (s *Service) configureInbox(ctx context.Context, deps ServiceDependencies) error {
 	if !deps.PostgresTransactions {
+		if s.Conf.PostgresTimeouts != (postgres.TransactionTimeouts{}) {
+			return errors.New("protoflow: PostgresTimeouts requires PostgreSQL transactions")
+		}
 		if deps.PublishOnly {
 			return errors.New("protoflow: publish-only registration requires PostgreSQL transactions")
 		}
@@ -24,7 +27,7 @@ func (s *Service) configureInbox(ctx context.Context, deps ServiceDependencies) 
 	if !ok || t == nil || s.subscriber != t || deps.Outbox != nil || s.Conf.PoisonQueue != "" {
 		return errors.New("protoflow: transactional handlers require one native PostgreSQL transport, native dead letters and no separate outbox")
 	}
-	inbox, err := t.OpenInbox(ctx)
+	inbox, err := t.OpenInboxWithTimeouts(ctx, s.Conf.PostgresTimeouts)
 	if err != nil {
 		return err
 	}

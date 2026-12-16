@@ -87,6 +87,7 @@ With [PostgreSQL transactions](docs/transactional-workers.md) enabled, the worke
 | Check | Evidence |
 | --- | --- |
 | Kill a process immediately before or after commit | [Two competing replacements and one balance change](internal/runtime/transactional_test.go) |
+| Pause a client with unfinished writes | [PostgreSQL releases the lock and rejects the stale commit](transport/postgres/timeouts_test.go) |
 | Concurrent requests and a failure on the second output | [PostgreSQL transaction tests](transport/postgres/work_test.go) |
 
 ## Connect an HTTP API

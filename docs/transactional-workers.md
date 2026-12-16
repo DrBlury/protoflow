@@ -121,6 +121,23 @@ result, replayed, err := svc.PostgresRequest(ctx, scope, key, body,
 
 Return `409` for `postgres.ErrConflict`. Return the original successful result on a replay. Use a new request ID for each HTTP attempt and keep the original submission ID for tracing. Results are stored as bytes. Never put credentials or unbounded response streams there. Protect backups and prune data according to your retention requirements.
 
+## A frozen worker can still hold locks
+
+Lease expiry permits a different worker to claim the input. It cannot release locks held by an old database session. For instance, a paused node can leave a transaction open between incrementing stock and committing the receipt. Another worker could block on the inbox entry or even on startup schema checks.
+
+An inbox sets two [PostgreSQL limits](https://www.postgresql.org/docs/16/runtime-config-client.html) for the duration of a transaction. These clocks run on the database even while the worker is frozen.
+
+| Setting | Default | What it bounds |
+| --- | --- | --- |
+| `Config.PostgresTimeouts.Statement` | 15 seconds | One SQL statement, including a wait for a lock. A timeout aborts the statement. Return the error so the attempt rolls back. |
+| `Config.PostgresTimeouts.Idle` | 15 seconds | Waiting for the next command in an open transaction. PostgreSQL disconnects a client that stays idle too long, releasing the transaction. |
+
+The limits cover `PostgresRequest`, `PostgresTransaction` and transactional consumers. Zero selects the default. Use a whole number of milliseconds from 1 ms through 24 hours. An existing stricter server setting wins. The [transaction-local settings](https://www.postgresql.org/docs/16/functions-admin.html#FUNCTIONS-ADMIN-SET) do not change another user of the connection. For a command journal set `journal.Config.PostgresTimeouts` too. That controls the separate admission transaction.
+
+For example, to allow a longer SQL statement while retaining the default idle period, set `cfg.PostgresTimeouts.Statement = 25 * time.Second` before constructing the service. Start with the defaults and measure before raising them. For the native transport use `OpenInboxWithTimeouts(ctx, postgres.TransactionTimeouts{Statement: 25 * time.Second})`. Existing non-transactional consumers do not acquire these limits.
+
+These bounds provide no deadline for a series of short statements, time spent waiting for a connection, or application code. Apply context deadlines, keep external timeouts below the idle limit and split long tasks into durable steps. A remote server can still complete a timed-out request. Reuse its delivery key. Monitor long transactions and blocking sessions during deployments. A database outage can delay recovery regardless of these limits.
+
 ## Operate replicas
 
 - **Write readiness.** Use `svc.PostgresWritable(ctx)` with a short deadline to check lifecycle and the actual queue pool. `svc.Ready(ctx)` alone is a local check. Use `postgres.CheckWritable(ctx, db)` for a separate application pool. Never gate liveness on these probes. Transactions check their own connection before entering the callback. A server in recovery or a session with a read-only default cannot admit new work through these transactions. This matters because [lib/pq can explicitly request read-write mode](https://github.com/lib/pq/blob/v1.10.9/conn_go18.go#L58-L82) regardless of the [session default](https://www.postgresql.org/docs/current/runtime-config-client.html). Probes cannot prove grants, storage capacity, replication safety or future commit success. Retry uncertain outcomes with the same identity.
@@ -139,4 +156,4 @@ From the Protoflow checkout with Go and Docker available, run
 scripts/test-brokers.sh -v -run 'Test(PostgresWorkerDeath|PostgresDrain|Transactional|Inbox|PostgresLease)' ./internal/runtime ./transport/postgres
 ```
 
-[The worker test](../internal/runtime/transactional_test.go) launches a child process twice. It blocks at a known point, checks the visible balance and leased input, kills the child, then starts two competing consumers. It checks a single 700-cent increment and one row on each of two output queues. [The transaction tests](../transport/postgres/work_test.go) race client retries and force a late fan-out error. Neither test assumes graceful termination.
+[The worker test](../internal/runtime/transactional_test.go) launches a child process twice. It blocks at a known point, checks the visible balance and leased input, kills the child, then starts two competing consumers. It checks a single 700-cent increment and one row on each of two output queues. [A stalled client test](../transport/postgres/timeouts_test.go) lets a second worker commit before the first callback returns, then verifies that the old client cannot commit its queued output. [The transaction tests](../transport/postgres/work_test.go) race client retries and force a late fan-out error. Neither test assumes graceful termination.

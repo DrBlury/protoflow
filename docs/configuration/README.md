@@ -165,6 +165,8 @@ msg.Metadata.Set("protoflow_delay", "5m")   // Process after 5 minutes
 
 Set `PostgresURL` to a PostgreSQL connection string. Protoflow creates its queue tables in the `protoflow` schema. The database role must be able to create that schema and the tables on initial startup.
 
+`Config.PostgresMaxOpenConns` bounds the queue pool per process. Zero selects ten. Allow at least three, and reserve room for any separate application pool and replicas during rolling updates. In transactional mode, two slots stay outside the callback concurrency limit for claiming, renewal and settlement.
+
 ### SQL delivery limits
 
 `Config.SQLMaxDeliver` counts **total native deliveries**, including the initial delivery. For the built-in SQLite and PostgreSQL transports, set it to 1 through 16. Zero retains the transport default. The limit applies when the subscriber returns a negative acknowledgement. A successful poison forward takes a separate path. Leave `PoisonQueue` empty to use native dead letters.
@@ -189,6 +191,8 @@ With the default middleware and a retryable error, this example can call a persi
 Setting `RetryMaxRetries` to zero in Protoflow’s default chain selects the library default of five retries. For a single handler invocation on each delivery, install a custom chain without retry middleware. Configure every worker sharing the queue consistently. Lease expiry, a worker crash or a manual replay can cause additional work. Keep side effects idempotent and [verify replay by message ID](../operations.md#recover-a-delivery).
 
 ## PostgreSQL transactions
+
+Transactional work uses [database-side timeouts](../transactional-workers.md#a-frozen-worker-can-still-hold-locks). `Config.PostgresTimeouts.Statement` and `Config.PostgresTimeouts.Idle` default to 15 seconds each. They bound one SQL command and the gap between commands in a transaction. Use a separate context deadline for the whole operation.
 
 Set `ServiceDependencies.PostgresTransactions` to commit handler writes through `postgres.Tx(ctx)` with the inbox and output queues. Set `PublishOnly` on the API replicas only. `Instance` adds a replica label to protected activity. [Read the crash matrix, setup and shutdown sequence](../transactional-workers.md) before enabling this mode. It uses native SQL retries and dead letters for all handler formats, including CloudEvents.
 
@@ -252,7 +256,7 @@ For a host-managed shutdown, mark the API unavailable first. Drain outstanding r
 
 The metrics and handler endpoints have no built-in authentication. Set `HTTPBindHost: "127.0.0.1"` for private development. `WebUIEnabled` exposes the read-only `/api/handlers` endpoint. Supply `ServiceDependencies.Dashboard` to mount a page at `/`. The operations routes require a separate token and same-origin browser requests.
 
-CloudEvents preserve the event ID across retries. `RegisterCloudEventsHandler` accepts a display name and a positive `MaxAttempts` override. The default is three total attempts, including the first delivery. Size the retry budget to cover the intended attempts. Failed events are forwarded to `<event-type>.dead` with their original type and source. If forwarding fails, the router gets an error. Broker redelivery depends on the selected transport. SQLite, PostgreSQL and JetStream support the `PublishEventAfter` delay field.
+CloudEvents preserve the event ID across retries. `RegisterCloudEventsHandler` accepts a display name and a positive `MaxAttempts` override. The default is three total attempts, including the first delivery. Size the retry budget to cover the intended attempts. Outside PostgreSQL transactional mode, failed events are forwarded to `<event-type>.dead` with their original type and source. If forwarding fails, the router gets an error. Broker redelivery depends on the selected transport. SQLite, PostgreSQL and JetStream support the `PublishEventAfter` delay field.
 
 ## Configuration Validation
 

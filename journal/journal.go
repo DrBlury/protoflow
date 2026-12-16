@@ -34,6 +34,9 @@ type Config struct {
 	// pointed at this journal's database and search path. A dead letter
 	// pauses only its own scope until it is replayed.
 	PostgresTransactions bool
+	// PostgresTimeouts bounds admission when PostgresTransactions is enabled.
+	// Relay and decision transactions inherit the service's limits.
+	PostgresTimeouts postgres.TransactionTimeouts
 	// RetryAfter is the lease on a published but undecided command. A slow
 	// consumer can see duplicates after the lease expires. Default is 5 seconds.
 	// Leave it unset for PostgresTransactions, where the queue owns retries.
@@ -113,6 +116,12 @@ func Open[C, S any](ctx context.Context, db *sql.DB, cfg Config) (*Journal[C, S]
 	if cfg.PostgresTransactions && (cfg.Dialect != Postgres || cfg.RetryAfter != 0) {
 		return nil, errors.New("journal: transactional relay requires PostgreSQL and queue-managed retries (leave RetryAfter unset)")
 	}
+	if err := cfg.PostgresTimeouts.Validate(); err != nil {
+		return nil, err
+	}
+	if !cfg.PostgresTransactions && cfg.PostgresTimeouts != (postgres.TransactionTimeouts{}) {
+		return nil, errors.New("journal: PostgresTimeouts requires PostgreSQL transactions")
+	}
 	if cfg.RetryAfter == 0 {
 		cfg.RetryAfter = 5 * time.Second
 	}
@@ -123,6 +132,13 @@ func Open[C, S any](ctx context.Context, db *sql.DB, cfg Config) (*Journal[C, S]
 		return nil, err
 	}
 	return &Journal[C, S]{db: db, cfg: cfg, wake: make(chan struct{}, 1)}, nil
+}
+
+func (j *Journal[C, S]) admission(ctx context.Context) (*sql.Tx, error) {
+	if j.cfg.PostgresTransactions {
+		return j.cfg.PostgresTimeouts.BeginWrite(ctx, j.db, sql.LevelDefault)
+	}
+	return beginWrite(ctx, j.db, j.cfg.Dialect)
 }
 
 func beginWrite(ctx context.Context, db *sql.DB, dialect Dialect) (*sql.Tx, error) {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/drblury/protoflow/transport"
+	"github.com/drblury/protoflow/transport/postgres"
 )
 
 // Config groups the Pub/Sub settings required to initialise the Service. Each
@@ -68,6 +69,10 @@ type Config struct {
 	// PostgresMaxOpenConns limits the native queue pool per process. Zero
 	// uses the default of 10. Transactional work reserves two connections.
 	PostgresMaxOpenConns int
+
+	// PostgresTimeouts applies to opt-in inbox transactions. By default
+	// PostgreSQL limits each statement and each idle period to 15 seconds.
+	PostgresTimeouts postgres.TransactionTimeouts
 
 	// PoisonQueue receives messages that cannot be processed even after retries.
 	PoisonQueue string
@@ -247,6 +252,9 @@ func (c *Config) validateTransport() []error {
 	case "postgres", "postgresql":
 		if c.PostgresURL == "" {
 			return []error{errors.New("postgres: URL is required")}
+		}
+		if err := c.PostgresTimeouts.Validate(); err != nil {
+			return []error{err}
 		}
 		if _, err := transport.PostgresPoolSize(c); err != nil {
 			return []error{err}

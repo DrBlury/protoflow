@@ -15,6 +15,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestJournalAdmissionTimeout(t *testing.T) {
+	withDatabase(t, func(t *testing.T, db *sql.DB, cfg journal.Config) {
+		cfg.PostgresTimeouts.Statement = 120 * time.Millisecond
+		_, err := journal.Open[adjust, stock](t.Context(), db, cfg)
+		require.ErrorContains(t, err, "PostgresTimeouts")
+		if cfg.Dialect != journal.Postgres {
+			return
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+		defer cancel()
+		cfg.PostgresTransactions = true
+		cfg.RetryAfter = 0
+		j, err := journal.Open[adjust, stock](ctx, db, cfg)
+		require.NoError(t, err)
+		tx, err := db.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback() }()
+		_, err = tx.ExecContext(ctx, "LOCK TABLE protoflow_commands IN ACCESS EXCLUSIVE MODE")
+		require.NoError(t, err)
+		_, _, err = j.Submit(ctx, "hub", "original", adjust{Delta: 4})
+		require.ErrorContains(t, err, "statement timeout")
+		require.NoError(t, ctx.Err())
+		require.NoError(t, tx.Rollback())
+		op, again, err := j.Submit(ctx, "hub", "original", adjust{Delta: 4})
+		require.NoError(t, err)
+		require.False(t, again)
+		require.Equal(t, int64(1), op.Sequence)
+	})
+}
+
 func TestJournalReadOnlySession(t *testing.T) {
 	withDatabase(t, func(t *testing.T, db *sql.DB, cfg journal.Config) {
 		if cfg.Dialect != journal.Postgres {

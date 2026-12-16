@@ -133,6 +133,8 @@ Pass `deps` to `protoflow.TryNewService` and `cfg` to `journal.Open`. On API rep
 | Worker dies after commit, before acknowledgement | Decision, updated state, inbox and outputs | A redelivery finds the committed inbox identity and skips the handler. |
 | Attempts run out | One dead letter and a pending operation | Repair the cause and replay the original delivery. Other scopes can progress. Later commands for this scope wait. |
 
+With `PostgresTransactions`, `journal.Config.PostgresTimeouts` bounds the separate admission transaction. The relay and decision use the service's `Config.PostgresTimeouts`. Each defaults to 15 seconds per SQL statement and 15 seconds idle inside a transaction. Keep them aligned. A stalled client can hold a scope lock even after its queue lease expires. See [server-side limits and their scope](transactional-workers.md#a-frozen-worker-can-still-hold-locks).
+
 The journal remains the admission record. The queue owns retries after handoff. Alert on the age of pending operations and dead letters. **Do not purge a pending command's dead letter** or change its identity. Restore the journal, queue and inbox to the same point in time. Keep lease-based publishers separate. Before changing relay modes, drain queued and pending work and stop old replicas, or start a new topic with a migration plan.
 
 ## Operate the queue

@@ -30,7 +30,7 @@ func (j *Journal[C, S]) Submit(ctx context.Context, scope, key string, command C
 	}
 	hash := sha256.Sum256([]byte(key))
 	digest := hex.EncodeToString(hash[:])
-	tx, err := beginWrite(ctx, j.db, j.cfg.Dialect)
+	tx, err := j.admission(ctx)
 	if err != nil {
 		return Operation{}, false, err
 	}
