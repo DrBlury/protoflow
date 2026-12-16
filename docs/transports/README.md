@@ -1,38 +1,23 @@
-# Transport Comparison Guide
+# Choose a message transport
 
-This guide provides a comprehensive comparison of all supported transport backends in Protoflow, including their capabilities, performance characteristics, and recommended use cases.
+Choose the failure behavior before the broker. Acknowledging a delivery and committing a business change are separate operations unless the application coordinates them.
 
-## Feature Comparison Matrix
+## Feature comparison matrix
 
-| Feature | Channel | Kafka | RabbitMQ | AWS SQS | NATS | HTTP | File I/O | SQLite | PostgreSQL |
-|---------|---------|-------|----------|---------|------|------|----------|--------|------------|
-| **Message Persistence** | ❌ | ✅ | ✅ | ✅ | ✅* | ❌ | ✅ | ✅ | ✅ |
-| **Delayed Messages** | ❌ | ❌ | ✅ | ❌** | ❌ | ❌ | ❌ | ✅ | ✅ |
-| **Message Ordering** | ✅ | ✅*** | ✅ | ❌ | ✅ | N/A | ✅ | ✅ | ✅ |
-| **Consumer Groups** | ❌ | ✅ | ✅ | ✅ | ✅ | N/A | ❌ | ❌ | ✅**** |
-| **Dead Letter Queue** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **DLQ Inspection** | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ | ❌ | ✅ | ✅ |
-| **DLQ Replay** | ❌ | Manual | ✅ | ✅ | Manual | ❌ | ❌ | ✅ | ✅ |
-| **At-Least-Once Delivery** | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ |
-| **Exactly-Once (via transactions)** | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ |
-| **Horizontal Scaling** | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ |
-| **Cloud-Native** | ❌ | ⚪ | ⚪ | ✅ | ⚪ | ✅ | ❌ | ❌ | ✅ |
-| **Embedded/No Dependencies** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ |
-| **Message Prioritization** | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ✅***** | ✅***** |
-| **Queue Introspection** | ❌ | Limited | ✅ | ✅ | Limited | ❌ | ❌ | ✅ | ✅ |
-| **Message TTL** | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
-| **SKIP LOCKED Support** | N/A | N/A | N/A | N/A | N/A | N/A | N/A | ❌ | ✅ |
+| Transport | Good fit | What happens when a worker disappears |
+| --- | --- | --- |
+| `channel` | Tests or an isolated local run | In-process messages disappear |
+| `io` | Inspect an append log | Files need persistent storage. The reader's current position is local |
+| `http` | Live HTTP handoff | No persistent queue between endpoints. The sender needs a retry and deduplication policy |
+| `nats` | Live Core NATS notifications | No persistent stream. Use JetStream for durable subscriptions |
+| `nats-jetstream` | Shared durable consumers with an existing NATS cluster | Use stable groups and check stream retention and delivery limits |
+| `rabbitmq` | Existing exchanges and queues | Verify queue durability, publisher behavior, acknowledgements and redrive policy on the broker |
+| `kafka` | Partitioned streams | Use stable consumer groups and design for redelivery at an offset boundary |
+| `aws` | SNS and SQS infrastructure | Check subscriptions, permissions, visibility timeout and redrive on AWS |
+| `sqlite` | A single local deployment with a persistent file | Lease recovery requires the same database file. Pod-local storage can disappear |
+| `postgres` | Replicas with one shared database | Expired leases allow takeover. Enable [transactional workers](../transactional-workers.md) for a shared inbox and atomic SQL output |
 
-**Legend:**
-
-- ✅ Fully supported
-- ⚪ Possible with managed services
-- ❌ Not supported
-- NATS requires JetStream for persistence
-- ** SQS delay queues only support up to 15 minutes via visibility timeout
-- *** Kafka maintains order within partitions only
-- **** PostgreSQL supports concurrent consumers via SKIP LOCKED
-- ***** SQLite/PostgreSQL can be extended for priority via custom queries
+Use [the configuration reference](../configuration/README.md) for connection fields and [the broker test script](../../scripts/test-brokers.sh) for integration coverage. Delivery can repeat. A broker transaction alone cannot guarantee a single application write. Each PostgreSQL topic is a competing queue, so use distinct destinations for independent recipients.
 
 ## Transport Details
 
@@ -49,7 +34,7 @@ cfg := &protoflow.Config{
 **Pros:**
 
 - Zero external dependencies
-- Fastest possible throughput
+- No broker connection
 - Simplest setup
 
 **Cons:**
@@ -304,7 +289,7 @@ cfg := &protoflow.Config{
 
 - ✅ **Native delayed message support** - Schedule jobs for future processing
 - ✅ **SKIP LOCKED** - Efficient concurrent consumer support without blocking
-- Production-ready ACID compliance
+- Optional [atomic inbox and output queue](../transactional-workers.md)
 - Built-in DLQ with inspection and replay
 - Horizontal scaling with multiple consumers
 - Exponential backoff retry
@@ -314,7 +299,7 @@ cfg := &protoflow.Config{
 **Cons:**
 
 - Requires PostgreSQL server
-- Higher latency than dedicated message brokers
+- Budget for PostgreSQL storage, connection limits and backup recovery
 - Polling-based (configurable poll interval)
 
 **Delayed Messages:**
@@ -436,7 +421,7 @@ cfg := &protoflow.Config{
 ```go
 cfg := &protoflow.Config{
     PubSubSystem: "postgres",
-    PostgresURL:  "postgres://user:pass@postgres-cluster:5432/myapp?sslmode=require",
+    PostgresURL:  "postgres://user@postgres-cluster:5432/myapp?sslmode=verify-full",
 }
 ```
 
@@ -444,41 +429,17 @@ cfg := &protoflow.Config{
 
 ## Delayed Message Support Summary
 
-| Transport | Delayed Message Support | Max Delay | Configuration |
-|-----------|------------------------|-----------|---------------|
-| **PostgreSQL** | ✅ Native | Unlimited | `msg.Metadata.Set("protoflow_delay", "30s")` |
-| **SQLite** | ✅ Native | Unlimited | `msg.Metadata.Set("protoflow_delay", "30s")` |
-| **RabbitMQ** | ✅ Via Plugin | Unlimited | Requires `rabbitmq_delayed_message_exchange` plugin |
-| **AWS SQS** | ⚠️ Limited | 15 minutes | Via message timers or visibility timeout |
-| **Kafka** | ❌ Not Native | N/A | Requires external scheduler or custom implementation |
-| **NATS** | ❌ Not Supported | N/A | Would need external scheduler |
-| **Channel** | ❌ Not Supported | N/A | In-memory only |
-| **HTTP** | ❌ Not Supported | N/A | Synchronous only |
-| **File I/O** | ❌ Not Supported | N/A | Simple append log |
-
----
+Protoflow supports the `protoflow_delay` metadata field on PostgreSQL, SQLite and JetStream. Check the [transport settings](../configuration/README.md) and broker limits before choosing a delivery time. A delay is a lower bound. Polling, recovery and backlog can postpone processing.
 
 ## DLQ (Dead Letter Queue) Capabilities
 
-| Transport | DLQ Support | Inspection | Replay | Purge |
-|-----------|-------------|------------|--------|-------|
-| **PostgreSQL** | ✅ Built-in | ✅ | ✅ | ✅ |
-| **SQLite** | ✅ Built-in | ✅ | ✅ | ✅ |
-| **RabbitMQ** | ✅ Via DLX | ✅ | ✅ | ✅ |
-| **AWS SQS** | ✅ Native | ✅ | ✅ | ✅ |
-| **Kafka** | ⚠️ Manual setup | Limited | Manual | Manual |
-| **NATS** | ⚠️ Manual setup | Limited | Manual | Manual |
-| **Channel** | ✅ In-memory | ❌ | ❌ | ❌ |
-| **HTTP** | ✅ Via config | ❌ | ❌ | ❌ |
-| **File I/O** | ✅ Via config | ❌ | ❌ | ❌ |
-
----
+The protected operations API can inspect and replay rows on the built-in SQLite and PostgreSQL queues. Select one reviewed delivery, correct the failure and [replay it](../operations.md#recover-a-delivery) with its original identity. A PostgreSQL ID collision prevents restoring a duplicate active row. A poison forward or an external broker's own dead letters require a separate consumer or broker tooling.
 
 ## See Also
 
-- [Configuration Guide](configuration/README.md) - Detailed transport configuration
-- [Examples](../examples/) - Working examples for each transport
-  - [`examples/postgres/`](../examples/postgres/) - PostgreSQL transport with delayed messages
-  - [`examples/sqlite/`](../examples/sqlite/) - SQLite transport with delayed messages
-  - [`examples/hooks/`](../examples/hooks/) - Job lifecycle hooks
-  - [`examples/dlq_metrics/`](../examples/dlq_metrics/) - DLQ metrics collection
+- [Configuration guide](../configuration/README.md)
+- [Examples](../../examples/)
+- [PostgreSQL transport with delayed messages](../../examples/postgres/)
+- [SQLite jobs](../../examples/sqlite/)
+- [Job lifecycle hooks](../../examples/hooks/)
+- [DLQ metrics collection](../../examples/dlq_metrics/)

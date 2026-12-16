@@ -44,7 +44,7 @@ go run ./examples/operations
 
 [Find a failed delivery](docs/operations.md#find-one-delivery) by request, message or exact queue ID. One search checks every input registered on the shared SQL transport, even after a process restart clears Live flow. Export the selected page of metadata for a teammate. Replay checks one reviewed row inside the database transaction.
 
-The [console](docs/operations.md#enable-the-console) is optional. Its public summary shows handler statistics. Traces require a separate read or replay credential and retain the last **512 completions per process**. Payloads and raw errors stay out of the feed. A restart clears the in-memory history. Queue review and replay use native SQLite or PostgreSQL **message transports**.
+The [console](docs/operations.md#enable-the-console) is optional. Its public summary shows handler statistics. Traces require a separate read or replay credential. The default window holds **512 completions per process**. Payloads and raw errors stay out of the feed. A restart clears the in-memory history. Queue review and replay use native SQLite or PostgreSQL **message transports**.
 
 ## Route several topics
 
@@ -71,7 +71,7 @@ func registerOrders(svc *protoflow.Service) error {
 }
 ```
 
-Either input invokes the same handler independently. Each result goes to every destination in declaration order. A failure can leave one destination with a copy while another has none. On retry, deduplicate effects using `protoflow.MetadataKeyRouteID` and a domain key for the business operation. The [routing guide](docs/handlers/routing.md) covers all four formats, cycles and partial publication.
+Either input invokes the same handler independently. Each result goes to every destination in declaration order. By default a failure can leave one destination with a copy while another has none. On retry, deduplicate effects using `protoflow.MetadataKeyRouteID` and a domain key for the business operation. The [routing guide](docs/handlers/routing.md) covers all four formats, cycles and partial publication.
 
 | Question | Where to verify |
 | --- | --- |
@@ -79,6 +79,15 @@ Either input invokes the same handler independently. Each result goes to every d
 | What if a later publish fails? | [Partial publication tests](internal/runtime/routes_test.go) |
 | Can two operators replay the same row? | [SQLite and PostgreSQL race tests](internal/runtime/operations_sql_test.go) |
 | What happens when processing exceeds a lease? | [Worker renewal and the rolling upgrade sequence](docs/operations.md#slow-workers-and-restarts) |
+
+## Run replaceable workers
+
+With [PostgreSQL transactions](docs/transactional-workers.md) enabled, the worker commits its duplicate check, SQL changes and every output queue row together. A replacement can acknowledge the original delivery without repeating the committed change. The protected Live flow window spans replicas. Clients still need stable retry keys and external calls need their own safeguards.
+
+| Check | Evidence |
+| --- | --- |
+| Kill a process immediately before or after commit | [Two competing replacements and one balance change](internal/runtime/transactional_test.go) |
+| Concurrent requests and a failure on the second output | [PostgreSQL transaction tests](transport/postgres/work_test.go) |
 
 ## Connect an HTTP API
 

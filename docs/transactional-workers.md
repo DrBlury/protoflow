@@ -1,0 +1,121 @@
+# Replace a worker without applying an order twice
+
+Choose this mode when replicas consume from **one PostgreSQL queue** and all irreversible changes for a delivery fit in **one transaction on that database**. A replacement needs the database connection and the same topic names. Its filesystem can be empty.
+
+For an email, card charge, webhook, object upload or write to another database, queue an intent on a separate topic. Give the receiver a stable business ID and reconcile its outcome. SQL rollback cannot undo a remote call.
+
+## What survives a crash
+
+| Where the worker stops | What PostgreSQL has | What another worker does |
+| --- | --- | --- |
+| Before the handler writes anything | Leased input | Claims it when the lease expires |
+| After a balance change, before commit | Uncommitted transaction, leased input | PostgreSQL rolls back when it detects the lost connection. The next attempt can apply the change |
+| After writing the first of two outputs, before the second succeeds | Both outputs and the balance are in one transaction | A failure rolls back the whole group |
+| After commit, before acknowledgement | Inbox entry, balance and every queued output, plus the old input | Recognizes the delivery, skips the callback and acknowledges it |
+| After acknowledgement | Committed effect and any unconsumed output | Continues with the next delivery |
+
+Delivery is **at least once**. For a retained topic and message UUID, at most one callback can commit through this inbox. A callback can start more than once. Two independently generated UUIDs represent different deliveries, even when their JSON is identical. A caller that retries a submission needs its own stable key.
+
+## Register a worker
+
+Give each service or trust boundary a separate database. Use the same DB and queue schema on every replica. Bring your own TLS-verified connection string. Import `github.com/drblury/protoflow` and `github.com/drblury/protoflow/transport/postgres`. Existing services keep their previous behavior until you enable this option.
+
+```go
+cfg := &protoflow.Config{
+    PubSubSystem:  "postgres",
+    PostgresURL:   os.Getenv("POSTGRES_URL"),
+    SQLMaxDeliver: 4,
+}
+svc, err := protoflow.TryNewService(cfg, protoflow.NewSlogServiceLogger(slog.Default()), ctx,
+    protoflow.ServiceDependencies{
+        PostgresTransactions: true,
+        Instance:             os.Getenv("POD_NAME"),
+    })
+if err != nil {
+    return err
+}
+defer svc.Stop()
+```
+
+Assume a migration has created `account_totals(account_id text primary key, cents bigint not null)`. Register this handler before `svc.Start(ctx)`. The additive update makes duplicate booking visible.
+
+```go
+type Credit struct {
+    Account string `json:"account"`
+    Cents   int64  `json:"cents"`
+}
+
+err = protoflow.RegisterJSONRoutes(svc, protoflow.Routes{
+    Inputs:  []string{"credits.web", "credits.store"},
+    Outputs: []string{"credits.audit", "credits.applied"},
+}, protoflow.JSONHandlerRegistration[*Credit, *Credit]{
+    Name: "credit",
+    Handler: func(ctx context.Context, event protoflow.JSONMessageContext[*Credit]) ([]protoflow.JSONMessageOutput[*Credit], error) {
+        c := event.Payload
+        if c == nil || c.Account == "" || c.Cents <= 0 {
+            return nil, protoflow.ErrUnprocessable
+        }
+        tx, ok := postgres.Tx(ctx)
+        if !ok {
+            return nil, errors.New("credit requires PostgreSQL transactions")
+        }
+        _, err := tx.ExecContext(ctx,
+            "INSERT INTO account_totals(account_id,cents) VALUES($1,$2) "+
+                "ON CONFLICT(account_id) DO UPDATE SET cents=account_totals.cents+excluded.cents",
+            c.Account, c.Cents)
+        if err != nil {
+            return nil, err
+        }
+        return []protoflow.JSONMessageOutput[*Credit]{{Message: c}}, nil
+    },
+})
+if err != nil {
+    return err
+}
+return svc.Start(ctx)
+```
+
+Use the callback's `ctx`, including on explicit `svc.PublishJSON(ctx, ...)` calls. Return every write or publish error. A new `sql.DB` connection or a new context bypasses the transaction. Finish all writes before returning. Do not retain the executor or launch background work from the callback. Raw handlers report success or failure by returning. Calling `Ack` or `Nack` on the isolated input rejects the attempt.
+
+### How the outbox works
+
+`protoflow.inbox` stores one hashed identity, an input hash and an optional result. PostgreSQL serializes concurrent inserts on the identity. The winner executes the handler. A conflicting retry waits, then returns the committed result or runs after rollback. Different bytes under a committed key return `postgres.ErrConflict`. Delivery identity uses the physical topic and transport UUID, independent of pod and handler names. The delivery fingerprint covers the payload. Keep business inputs in that payload.
+
+The **outbox is the queue**. Protoflow writes returned messages directly into `protoflow.messages` in the transaction, including all routed outputs. Consumers on those topics are the delivery workers. A second publisher or a scan of a log table is unnecessary. A topic without a consumer retains pending rows. There is no automatic forwarding to another broker.
+
+## Make client retries safe
+
+Run a copy of the same service with `PublishOnly: true` for HTTP ingress. Register the same handlers to keep input checks and queue visibility. This copy takes no work. Keep at least one API replica when scaling workers to zero.
+
+After authenticating and validating the request, use `svc.PostgresRequest(ctx, scope, key, fingerprint, callback)`. Scope by service, tenant, caller and operation as appropriate. Reject missing or ambiguous keys. Fingerprint all significant inputs including path, body and preconditions. On a timeout retry the same key and identical input.
+
+```go
+result, replayed, err := svc.PostgresRequest(ctx, scope, key, body,
+    func(txCtx context.Context) ([]byte, error) {
+        if err := svc.PublishCheckedJSON(txCtx, "credits.web", credit, nil); err != nil {
+            return nil, err
+        }
+        return []byte(submissionID), nil
+    })
+```
+
+Return `409` for `postgres.ErrConflict`. Return the original successful result on a replay. Use a new request ID for each HTTP attempt and keep the original submission ID for tracing. Results are stored as bytes. Never put credentials or unbounded response streams there. Protect backups and prune data according to your retention requirements.
+
+## Operate replicas
+
+- **Intake and shutdown.** Stop admission, drain HTTP, then call `svc.Drain(deadlineCtx)` while `StartContext` still has a live independent context. Cancel that context afterwards and wait for `StartContext` to return, even on timeout. A hard kill skips drain. The PostgreSQL lease defaults to 30 seconds. A new owner takes over after expiry and the old owner cannot acknowledge that claim.
+- **Concurrency.** Workers on a topic compete for rows. Use distinct topics for independent subscribers. No FIFO completion or priority is guaranteed. Use the [command journal](command-journal.md) for per-scope ordering. Keep transactions short, apply dependency deadlines and budget for connection pools across all replicas. The native pool defaults to ten connections. Eight slots can execute inbox transactions concurrently at this setting.
+- **Failure policy.** Leave `PoisonQueue` empty. Transactional handlers reject a separate `OutboxStore` or custom per-handler transport. Handler errors roll back, including CloudEvents errors. Native SQL delivery limits and the SQL dead-letter queue replace CloudEvents forwarding in this mode. Middleware surrounds the transaction. Keep business writes in the handler. Middleware cannot revise outputs after commit.
+- **Live flow.** Configure operations tokens on every replica that records or reads activity. PostgreSQL retains a rolling window of roughly 65,536 metadata entries. SQL success records commit with work. Failed-attempt and manual replay observations are best effort. A page contains up to 512 matches. Set a non-sensitive `Instance` label to identify the pod. Public counters remain per process.
+- **Database lifecycle.** Bootstrapping needs schema and table creation rights. Plan migrations and privileges before rollout. Keep inbox entries for at least your maximum redelivery, replay, restore and client retry horizon. Removing them permits a later retry to apply again. No automatic inbox deletion is enabled. Clean up completed work only under a reviewed retention plan. Monitor pending age, dead letters, storage, connection saturation and backups. Losing or restoring PostgreSQL can lose work. Recover the queue, inbox and application tables together.
+- **Rolling upgrades.** Drain all old consumers and stop old publishers before switching to this mode. Old workers can bypass the inbox. Resolve historical duplicate IDs and pending external side effects first. Keep identity rules stable across deployments.
+
+## Prove the crash boundaries
+
+From the Protoflow checkout with Go and Docker available, run
+
+```sh
+scripts/test-brokers.sh -v -run 'Test(PostgresWorkerDeath|PostgresDrain|Transactional|Inbox|PostgresLease)' ./internal/runtime ./transport/postgres
+```
+
+[The worker test](../internal/runtime/transactional_test.go) launches a child process twice. It blocks at a known point, checks the visible balance and leased input, kills the child, then starts two competing consumers. It checks a single 700-cent increment and one row on each of two output queues. [The transaction tests](../transport/postgres/work_test.go) race client retries and force a late fan-out error. Neither test assumes graceful termination.

@@ -66,6 +66,8 @@ For links from other tools, check the locked and unavailable views before trying
 
 For changes to queue management, test with two subscribers that share a database and an unrelated topic. Compare the summary and page counts before and after a replay. Exercise exact filters beyond the first page, full decimal IDs above the JavaScript integer boundary, a replaced message on the same row, a stale claim, a rollback, concurrent reviewers and an operation that outlives the original lease. A client given a stale revision must never retry without it. The [operator guide](docs/operations.md#slow-workers-and-restarts) includes the SQL test commands and upgrade sequence.
 
+For PostgreSQL transaction or shutdown changes run the [process-kill tests](docs/transactional-workers.md#prove-the-crash-boundaries). Check the visible value on both sides of commit and the active input lease before terminating the child. Keep fault injection in tests only. A unique receipt row alone cannot prove that a balance changed once.
+
 Before changing [multi-topic delivery](docs/handlers/routing.md), test every format with both in-process and SQL transports. Confirm a failure on one branch cannot silently drop another. Preserve the stable route identifier across retries, keep the correlation ID, and exercise an idempotent receiver.
 
 ## Submit a change

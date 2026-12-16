@@ -124,12 +124,33 @@ func (s *Service) serveEvents(w http.ResponseWriter, r *http.Request, canReplay 
 		operationError(w, http.StatusBadRequest)
 		return
 	}
+	items := s.operations.recent(limit, correlation)
+	shared := s.operations.history != nil
+	if shared {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		var err error
+		items, err = s.operations.history.RecentActivity(ctx, limit, correlation)
+		if err != nil {
+			operationError(w, http.StatusServiceUnavailable)
+			return
+		}
+		// A past identifier can become sensitive after key rotation.
+		for j := range items {
+			item := &items[j]
+			item.Instance = s.operations.identifier(item.Instance)
+			item.MessageID = s.operations.identifier(item.MessageID)
+			item.CorrelationID = s.operations.identifier(item.CorrelationID)
+			item.Handler = s.operations.identifier(item.Handler)
+			item.Topic = s.operations.identifier(item.Topic)
+		}
+	}
 	_, summary := s.operations.dlq.(transport.DLQCounter)
 	_, review := s.operations.dlq.(transport.DLQReview)
 	_, search := s.operations.dlq.(transport.DLQSearch)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"dlq_summary": summary, "dlq_review": review, "dlq_search": search,
-		"items": s.operations.recent(limit, correlation), "capacity": traceCapacity,
+		"items": items, "capacity": traceCapacity, "shared": shared,
 		"dlq_supported": s.operations.dlq != nil, "dlq_topics": s.dlqTopics(),
 		"can_replay": canReplay && s.operations.dlq != nil,
 	})
@@ -344,10 +365,17 @@ func (s *Service) replay(ctx context.Context, topic string, id int64, revision s
 	case err != nil:
 		return http.StatusServiceUnavailable
 	default:
-		s.operations.record(operationEvent{
-			Kind: "replayed", Topic: strings.Clone(topic), MessageID: s.operations.identifier(entry.MessageID),
+		event := operationEvent{
+			Instance: s.operations.instance, Kind: "replayed", Topic: strings.Clone(topic), MessageID: s.operations.identifier(entry.MessageID),
 			CorrelationID: s.operations.identifier(entry.CorrelationID),
-		}, started)
+		}
+		s.operations.record(event, started)
+		if s.operations.history != nil {
+			event.DurationMS = float64(time.Since(started)) / float64(time.Millisecond)
+			write, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer cancel()
+			_ = s.operations.history.RecordActivity(write, event)
+		}
 		return http.StatusOK
 	}
 }

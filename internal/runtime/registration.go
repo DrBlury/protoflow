@@ -98,6 +98,9 @@ func (s *Service) registerHandler(cfg handlerRegistration) error {
 }
 
 func (s *Service) bindTransport(cfg *handlerRegistration) error {
+	if s.inbox != nil && (cfg.Subscriber != nil || cfg.Publisher != nil) {
+		return fmt.Errorf("protoflow: transactional handlers must use the service transport")
+	}
 	if cfg.Subscriber == nil {
 		cfg.Subscriber = s.subscriber
 		if s.subscriber != nil && (s.closeSubscriber != nil || s.closePublisher != nil) {
@@ -147,6 +150,13 @@ func (s *Service) addHandler(cfg handlerRegistration) error {
 	}
 	s.handlers = append(s.handlers, info)
 
+	if s.publishOnly {
+		s.registerSubscription(cfg)
+		return nil
+	}
+	if s.inbox != nil {
+		cfg.Handler = s.transactional(cfg)
+	}
 	cfg.Handler = wrapHandlerWithStats(cfg.Handler, stats, s.getErrorClassifier())
 
 	s.router.AddHandler(

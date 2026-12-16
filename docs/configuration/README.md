@@ -188,6 +188,10 @@ With the default middleware and a retryable error, this example can call a persi
 
 Setting `RetryMaxRetries` to zero in Protoflow’s default chain selects the library default of five retries. For a single handler invocation on each delivery, install a custom chain without retry middleware. Configure every worker sharing the queue consistently. Lease expiry, a worker crash or a manual replay can cause additional work. Keep side effects idempotent and [verify replay by message ID](../operations.md#recover-a-delivery).
 
+## PostgreSQL transactions
+
+Set `ServiceDependencies.PostgresTransactions` to commit handler writes through `postgres.Tx(ctx)` with the inbox and output queues. Set `PublishOnly` on the API replicas only. `Instance` adds a replica label to protected activity. [Read the crash matrix, setup and shutdown sequence](../transactional-workers.md) before enabling this mode. It uses native SQL retries and dead letters for all handler formats, including CloudEvents.
+
 ## Service lifecycle
 
 Use `TryNewService` for configuration, transport and middleware construction errors. The HTTP message transport binds during construction. Register handlers, HTTP routes and middleware before `Start`. Check every registration error. Handler names must be unique. Dispose of an unused service with `Stop` if registration fails.

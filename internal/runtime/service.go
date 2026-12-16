@@ -12,8 +12,11 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/drblury/protoflow/transport/postgres"
 
 	"github.com/ThreeDotsLabs/watermill/message"
 
@@ -43,6 +46,15 @@ type OutboxStore interface {
 // ServiceDependencies holds the optional collaborators that the Service can use.
 // Leave fields nil to skip the related middleware.
 type ServiceDependencies struct {
+	// PostgresTransactions requires a single native PostgreSQL queue. Handlers
+	// get a transactional SQL executor through postgres.Tx(ctx). Returned
+	// messages and inbox completion commit with SQL writes through that executor.
+	PostgresTransactions bool
+	// PublishOnly registers contracts and queues for checks and operations but
+	// starts no consumers. Run a separate worker deployment against the same DB.
+	PublishOnly bool
+	// Instance is a non-secret replica label for the protected event timeline.
+	Instance string
 	// Dashboard optionally serves GET / on the WebUI listener. The page is public.
 	Dashboard                 http.Handler
 	Outbox                    OutboxStore
@@ -55,8 +67,12 @@ type ServiceDependencies struct {
 
 // Service wires a Watermill router, publisher, subscriber, and middleware chain.
 type Service struct {
-	Conf   *configpkg.Config
-	Logger loggingpkg.ServiceLogger
+	queue       *postgres.Transport
+	inbox       *postgres.Inbox
+	publishOnly bool
+	draining    atomic.Bool
+	Conf        *configpkg.Config
+	Logger      loggingpkg.ServiceLogger
 
 	publisher  message.Publisher
 	subscriber message.Subscriber
@@ -160,6 +176,9 @@ func TryNewService(conf *configpkg.Config, log loggingpkg.ServiceLogger, ctx con
 	}
 
 	s.ownTransport(transport)
+	if err = s.configureInbox(ctx, deps); err != nil {
+		return nil, errors.Join(err, s.releaseTransport())
+	}
 
 	router, err := message.NewRouter(message.RouterConfig{}, wmLogger)
 	if err != nil {
@@ -280,6 +299,8 @@ func (s *Service) stop(cause error) {
 func (s *Service) registerConfiguredMiddlewares(deps ServiceDependencies) error {
 	if s.Conf.OperationsToken != "" || s.Conf.OperationsReadToken != "" {
 		s.operations = newOperations(s.Conf.OperationsToken, s.Conf.OperationsReadToken, s.subscriber)
+		s.operations.history = s.queue
+		s.operations.instance = s.operations.identifier(deps.Instance)
 		s.router.AddMiddleware(s.operations.observe)
 	}
 	var defaults []MiddlewareRegistration
@@ -347,6 +368,14 @@ func (s *Service) Publish(ctx context.Context, topic string, msgs ...*message.Me
 	}
 	for _, msg := range msgs {
 		attachPublishContext(ctx, msg)
+	}
+	if s.queue != nil {
+		return s.enqueue(ctx, topic, msgs)
+	}
+	if ctx != nil {
+		if _, ok := postgres.Tx(ctx); ok {
+			return errors.New("protoflow: cannot publish an inbox transaction through a nontransactional service")
+		}
 	}
 	return s.operations.wrapPublisher(s.publisher).Publish(topic, msgs...)
 }

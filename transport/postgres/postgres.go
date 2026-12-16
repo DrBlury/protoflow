@@ -116,6 +116,10 @@ type Transport struct {
 	closed     bool
 	closedMu   sync.RWMutex
 	closedChan chan struct{}
+	slots      chan struct{}
+	intake     sync.Mutex
+	draining   chan struct{}
+	inFlight   int
 	wg         sync.WaitGroup
 }
 
@@ -160,6 +164,8 @@ func newTransport(cfg Config, logger watermill.LoggerAdapter, maxDeliver int) (*
 		logger:        logger,
 		subscriptions: make(map[string]chan *message.Message),
 		closedChan:    make(chan struct{}),
+		// Keep capacity for renewals and acknowledgement under heavy workloads.
+		slots: make(chan struct{}, max(1, cfg.MaxOpenConns-2)),
 	}
 
 	if err := t.initSchema(); err != nil {
@@ -171,15 +177,10 @@ func newTransport(cfg Config, logger watermill.LoggerAdapter, maxDeliver int) (*
 }
 
 func (t *Transport) initSchema() error {
-	// #nosec G201 - schema name is validated/sanitized via withDefaults()
-	_, err := t.db.Exec(fmt.Sprintf(`CREATE SCHEMA IF NOT EXISTS %s`, t.config.SchemaName))
-	if err != nil {
-		return fmt.Errorf("failed to create schema: %w", err)
-	}
-
-	// #nosec G201 - schema name is validated/sanitized via withDefaults()
+	// #nosec G201 -- newTransport validates the identifier.
 	schema := fmt.Sprintf(`
-	CREATE TABLE IF NOT EXISTS %[1]s.messages (
+	CREATE SCHEMA IF NOT EXISTS %[1]s;
+ CREATE TABLE IF NOT EXISTS %[1]s.messages (
 		id BIGSERIAL PRIMARY KEY,
 		uuid TEXT NOT NULL UNIQUE,
 		topic TEXT NOT NULL,
@@ -192,8 +193,8 @@ func (t *Transport) initSchema() error {
 		status TEXT DEFAULT 'pending'
 	);
 
-	CREATE INDEX IF NOT EXISTS idx_messages_topic_status_available
-		ON %[1]s.messages(topic, status, available_at)
+	CREATE INDEX IF NOT EXISTS idx_messages_ready
+		ON %[1]s.messages(topic, available_at, id)
 		WHERE status = 'pending';
 
 	CREATE INDEX IF NOT EXISTS idx_messages_uuid ON %[1]s.messages(uuid);
@@ -215,8 +216,7 @@ func (t *Transport) initSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_dlq_failed_at ON %[1]s.dead_letter_queue(failed_at);
 	`, t.config.SchemaName)
 
-	_, err = t.db.Exec(schema)
-	return err
+	return t.bootstrap(schema)
 }
 
 // Publish publishes messages to the specified topic.
@@ -228,28 +228,20 @@ func (t *Transport) Publish(topic string, messages ...*message.Message) error {
 	}
 	t.closedMu.RUnlock()
 
-	tx, err := t.db.Begin()
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer func() {
-		if err := tx.Rollback(); err != nil && err != sql.ErrTxDone {
-			if t.logger != nil {
-				t.logger.Error("failed to rollback transaction", err, nil)
-			}
-		}
-	}()
+	return t.PublishContext(context.Background(), topic, messages...)
+}
 
-	stmt, err := tx.Prepare(fmt.Sprintf(`
-		INSERT INTO %s.messages (uuid, topic, payload, metadata, available_at)
-		VALUES ($1, $2, $3, $4, statement_timestamp() + $5 * INTERVAL '1 microsecond')
-	`, t.config.SchemaName))
-	if err != nil {
-		return fmt.Errorf("failed to prepare statement: %w", err)
-	}
-	defer stmt.Close()
-
+func (t *Transport) enqueue(ctx context.Context, tx *sql.Tx, topic string, messages []*message.Message) error {
+	// #nosec G201 -- newTransport validates the schema. Use RETURNING to detect suppressed inserts.
+	stmt := fmt.Sprintf(`
+  INSERT INTO %s.messages (uuid, topic, payload, metadata, available_at)
+  VALUES ($1, $2, $3, $4, statement_timestamp() + $5 * INTERVAL '1 microsecond')
+  RETURNING id
+ `, t.config.SchemaName)
 	for _, msg := range messages {
+		if msg == nil || msg.UUID == "" {
+			return fmt.Errorf("postgres: publication needs a stable message ID")
+		}
 		metadata, err := json.Marshal(msg.Metadata)
 		if err != nil {
 			return fmt.Errorf("failed to marshal metadata: %w", err)
@@ -269,14 +261,11 @@ func (t *Transport) Publish(topic string, messages ...*message.Message) error {
 			}
 		}
 
-		_, err = stmt.Exec(msg.UUID, topic, msg.Payload, metadata, delayMicros)
+		var id int64
+		err = tx.QueryRowContext(ctx, stmt, msg.UUID, topic, msg.Payload, metadata, delayMicros).Scan(&id)
 		if err != nil {
 			return fmt.Errorf("failed to insert message: %w", err)
 		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
 	return nil
@@ -309,17 +298,22 @@ func (t *Transport) pollMessages(ctx context.Context, topic string, msgChan chan
 	defer t.wg.Done()
 	defer close(msgChan)
 
-	ticker := time.NewTicker(t.config.PollInterval)
-	defer ticker.Stop()
-
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.closedChan:
 			return
-		case <-ticker.C:
-			t.processAvailableMessages(ctx, topic, msgChan)
+		case <-timer.C:
+			// Back off only when idle or unhealthy. A busy queue should not be
+			// throttled to one delivery per polling interval.
+			delay := t.config.PollInterval
+			if t.processAvailableMessages(ctx, topic, msgChan) {
+				delay = 0
+			}
+			timer.Reset(delay)
 		}
 	}
 }
@@ -359,7 +353,11 @@ func (t *Transport) fetchAndLockMessage(ctx context.Context, topic string) (leas
 	return claim, msg, nil
 }
 
-func (t *Transport) processAvailableMessages(ctx context.Context, topic string, msgChan chan *message.Message) {
+func (t *Transport) processAvailableMessages(ctx context.Context, topic string, msgChan chan *message.Message) bool {
+	if !t.enter() {
+		return false
+	}
+	defer t.leave()
 	claim, msg, err := t.fetchAndLockMessage(ctx, topic)
 	if err == nil {
 		err = claim.Deliver(ctx, t.closedChan, msgChan, msg, t.config.LockTimeout, t.renew, t.finish)
@@ -367,6 +365,7 @@ func (t *Transport) processAvailableMessages(ctx context.Context, topic string, 
 	if err != nil && err != sql.ErrNoRows && ctx.Err() == nil && t.logger != nil {
 		t.logger.Error("PostgreSQL delivery failed", err, nil)
 	}
+	return err == nil
 }
 
 func (t *Transport) renew(ctx context.Context, claim lease.Claim) (time.Time, error) {
@@ -505,7 +504,7 @@ func (t *Transport) ReplayDLQMessage(dlqID int64) error {
 			RETURNING uuid, original_topic, payload, metadata
 		)
 		INSERT INTO %[1]s.messages (uuid, topic, payload, metadata, retry_count)
-		SELECT uuid || '-replay-' || extract(epoch from now())::bigint, original_topic, payload, metadata, 0
+		SELECT uuid, original_topic, payload, metadata, 0
 		FROM replayed
 	`, t.config.SchemaName)
 
@@ -543,7 +542,7 @@ func (t *Transport) ReplayAllDLQ(topic string) (int64, error) {
 			RETURNING uuid, original_topic, payload, metadata
 		)
 		INSERT INTO %[1]s.messages (uuid, topic, payload, metadata, retry_count)
-		SELECT uuid || '-replay-' || extract(epoch from now())::bigint || '-' || row_number() OVER (), original_topic, payload, metadata, 0
+		SELECT uuid, original_topic, payload, metadata, 0
 		FROM replayed
 	`, t.config.SchemaName)
 

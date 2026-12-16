@@ -41,6 +41,9 @@ func (sub *subscription) Subscribe(context.Context, string) (<-chan *message.Mes
 func (sub *subscription) Close() error { return sub.closeSource() }
 
 func (s *Service) openSubscriptions(ctx context.Context, fail context.CancelCauseFunc) error {
+	if s.publishOnly {
+		return nil
+	}
 	for _, sub := range s.subscriptions {
 		if err := context.Cause(ctx); err != nil {
 			return err

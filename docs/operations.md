@@ -49,7 +49,7 @@ Operations routes accept a single `Authorization: Bearer <token>` header and an 
 
 ## Help a new operator get started
 
-In **Live flow**, unlock with a read credential. Choose any card under **Follow a recent request**. Each shows the earliest visible topic for that ID, the time of its latest event and counts from this process’s recent window. A failed attempt can still appear after recovery. **Dead letters** shows which deliveries are still waiting in a supported SQL queue.
+In **Live flow**, unlock with a read credential. Choose any card under **Follow a recent request**. Each shows the earliest visible topic for that ID, the time of its latest event and counts from the recent window. A failed attempt can still appear after recovery. **Dead letters** shows which deliveries are still waiting in a supported SQL queue.
 
 [![Choose a recent parcel request to open its timeline](../assets/recent-requests.png)](../examples/operations/main.go)
 
@@ -94,7 +94,9 @@ External producers that bypass the service should set `correlation_id` in the me
 
 A successful publication means the transport accepted the call. A handler can still fail later. A synchronous transport can finish processing before the initial publish returns. Processing reflects the outer middleware result, so retries inside that chain appear as one completion. Fan-out records each actual destination separately.
 
-Each process retains its latest 512 completions in memory. Restarting clears the trace. Query the replica that handled the request. The feed excludes payloads, arbitrary metadata and raw failures. Keep credentials and personal information out of names, topics and IDs. Identifiers longer than 256 bytes or outside visible ASCII are omitted.
+By default each process retains its latest 512 completions in memory. Restarting clears the trace. Query the replica that handled the request. The feed excludes payloads, arbitrary metadata and raw failures. Keep credentials and personal information out of names, topics and IDs. Identifiers longer than 256 bytes or outside visible ASCII are omitted.
+
+For [transactional PostgreSQL workers](transactional-workers.md), `shared: true` indicates a database window of roughly 65,536 event IDs. The correlation filter runs before the 512-row page limit. The optional `instance` field identifies the replica. IDs are database sequence numbers. Commit and observation order can differ between replicas. Success records for handlers and their queued outputs commit together. Failed attempts, standalone publish observations and manual replay markers are best effort. A redelivery of an already committed input does not add a second successful handler record.
 
 ## Recover a delivery
 

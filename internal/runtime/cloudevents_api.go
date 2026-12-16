@@ -205,6 +205,11 @@ func (s *Service) wrapCloudEventsOutput(reg CloudEventsHandlerRegistration, forw
 		}
 		msg.Metadata.Set(ce.ExtAttempt, strconv.Itoa(attempt))
 		err := reg.Handler(ctx, evt)
+		// Returning success for a delayed retry or skip would commit the
+		// handler's partial writes. Transactional handlers use native SQL delivery.
+		if err != nil && s.inbox != nil {
+			return nil, err
+		}
 		if err == nil && forward != nil {
 			return forward(ctx, evt)
 		}

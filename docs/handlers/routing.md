@@ -37,6 +37,8 @@ func registerOrders(svc *protoflow.Service) error {
 
 Read the current subscription with `protoflow.InputTopic(ctx)`. If a batch returns two results to two outputs, each destination receives both results in the order returned. Return `nil, nil` for a filtered message. Omit `Outputs` for a terminal consumer and return no messages.
 
+With [PostgreSQL transactions](../transactional-workers.md), outputs are inserted in the same transaction as the input's completion. A failed destination rolls back every branch. Consumers still run independently and may finish in a different order.
+
 ## Protobuf
 
 Reuse your generated types and the usual registration options. This example uses `google.golang.org/protobuf/types/known/wrapperspb`. Each input gets the same protobuf prototype and outgoing validation happens before routing.

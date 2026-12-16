@@ -13,22 +13,16 @@ import (
 	"github.com/ThreeDotsLabs/watermill/message"
 
 	"github.com/drblury/protoflow/transport"
+	"github.com/drblury/protoflow/transport/postgres"
 )
 
 const traceCapacity = 512
 
-type operationEvent struct {
-	ID            string    `json:"id"`
-	At            time.Time `json:"at"`
-	Kind          string    `json:"kind"`
-	Handler       string    `json:"handler"`
-	Topic         string    `json:"topic"`
-	MessageID     string    `json:"message_id"`
-	CorrelationID string    `json:"correlation_id"`
-	DurationMS    float64   `json:"duration_ms"`
-}
+type operationEvent = postgres.Activity
 
 type operations struct {
+	instance       string
+	history        *postgres.Transport
 	writer, reader [sha256.Size]byte
 	dlq            transport.DLQOperations
 
@@ -74,7 +68,7 @@ func (o *operations) identifier(value string) string {
 
 func (o *operations) event(topic string, msg *message.Message) operationEvent {
 	return operationEvent{
-		Topic: o.identifier(topic), Handler: o.identifier(message.HandlerNameFromCtx(msg.Context())),
+		Instance: o.instance, Topic: o.identifier(topic), Handler: o.identifier(message.HandlerNameFromCtx(msg.Context())),
 		MessageID: o.identifier(msg.UUID), CorrelationID: o.identifier(messageCorrelation(msg)),
 	}
 }
@@ -123,6 +117,14 @@ func (o *operations) observe(next message.HandlerFunc) message.HandlerFunc {
 			event.Kind = "poisoned"
 		case err != nil:
 			event.Kind = "failed"
+		}
+		if o.history != nil && err != nil {
+			// Diagnostics must not turn a failed handler into a success. The
+			// business transaction was rolled back before this observation.
+			write, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			event.DurationMS = float64(time.Since(started)) / float64(time.Millisecond)
+			_ = o.history.RecordActivity(write, event)
+			stop()
 		}
 		o.record(event, started)
 		return out, err

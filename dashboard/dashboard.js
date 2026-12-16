@@ -620,7 +620,7 @@
     visible = events.filter(
       (e) =>
         (!kind || kind === e.kind) &&
-        matches(term, [e.handler, e.topic, e.message_id, e.correlation_id]),
+        matches(term, [e.handler, e.topic, e.message_id, e.correlation_id, e.instance || ""]),
     );
     if (correlation) visible.reverse();
     $("position").textContent = visible.length + " shown";
@@ -653,7 +653,7 @@
         el(
           "div",
           "route",
-          [event.handler && event.topic, event.message_id]
+          [event.handler && event.topic, event.message_id, event.instance]
             .filter(Boolean)
             .join(" · "),
         ),
@@ -1003,7 +1003,9 @@
     if (tab === "stream") {
       events = data.items;
       $("flowNote").textContent =
-        "Select a correlation ID to follow a request. This process keeps up to " +
+        data.shared
+          ? "Shared across replicas in PostgreSQL. Select a request to search the recent history. Up to " + data.capacity + " matches are shown. Payloads are excluded."
+          : "Select a correlation ID to follow a request. This process keeps up to " +
         data.capacity +
         " recent events in memory. Payloads are excluded. Exported metadata includes identifiers.";
       showEvents();

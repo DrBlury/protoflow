@@ -16,6 +16,9 @@ func (s *Service) Ready(ctx context.Context) error {
 	if s == nil || s.router == nil {
 		return errspkg.ErrServiceRequired
 	}
+	if s.draining.Load() {
+		return errspkg.ErrServiceStopped
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

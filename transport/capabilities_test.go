@@ -162,7 +162,8 @@ func TestPredefinedCapabilities(t *testing.T) {
 		assert.Equal(t, "postgres", PostgresCapabilities.Name)
 		assert.True(t, PostgresCapabilities.SupportsDelay)
 		assert.True(t, PostgresCapabilities.SupportsNativeDLQ)
-		assert.True(t, PostgresCapabilities.SupportsPriority)
+		assert.False(t, PostgresCapabilities.SupportsPriority)
+		assert.False(t, PostgresCapabilities.SupportsOrdering)
 	})
 
 	t.Run("HTTPCapabilities", func(t *testing.T) {

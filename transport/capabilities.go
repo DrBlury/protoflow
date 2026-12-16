@@ -168,12 +168,12 @@ var (
 		Name:              "postgres",
 		SupportsDelay:     true,
 		SupportsNativeDLQ: true,
-		SupportsOrdering:  true,
+		SupportsOrdering:  false, // Concurrent claims can finish in any order.
 		SupportsTracing:   false,
 		SupportsBatching:  true,
 		SupportsAck:       true,
 		SupportsNack:      true,
-		SupportsPriority:  true,
+		SupportsPriority:  false,
 	}
 
 	// HTTPCapabilities for HTTP-based transport.
