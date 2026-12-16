@@ -107,12 +107,40 @@ op, replay, err := book.Submit(ctx, warehouse, key, command)
 
 A transport-level duplicate still carries the original command ID. The worker verifies the ID, scope, position and payload against the admission record. Repeated delivery of a committed decision returns that decision.
 
+## Run replaceable workers
+
+When the journal and queue share PostgreSQL, give each replica the same database, search path, queue schema and topic. Configure the [transactional service](transactional-workers.md) and open the journal with both switches enabled.
+
+```go
+deps := protoflow.ServiceDependencies{
+    PostgresTransactions: true,
+    PublishOnly:          role == "api",
+}
+cfg := journal.Config{
+    Dialect:              journal.Postgres,
+    Topic:                "inventory.commands",
+    PostgresTransactions: true,
+}
+```
+
+Pass `deps` to `protoflow.TryNewService` and `cfg` to `journal.Open`. On API replicas call `book.Run(ctx, svc)` with the concrete service and handle its error. Keep at least one relay running even when there are zero workers. On worker replicas call `book.Consume` with the **handler context**. Do not start a second transaction. Leave `RetryAfter` unset. The [transactional test](../journal/transactional_test.go) uses two relays, a three-connection queue pool and no consumer during dispatch.
+
+| Interruption | What remains in PostgreSQL | Recovery |
+| --- | --- | --- |
+| API commits admission but dies before relaying | Command and sequence | Another relay finds the oldest undecided command in the scope. A client can retry with its original key. |
+| Relay dies during publication | Either no change or one dispatch marker and one queued row | An uncommitted claim rolls back. A committed handoff stays queued however long workers are offline. |
+| Worker dies before commit | Last committed state and a leased delivery | The lease expires. Another worker retries the full transaction, including any returned publications. |
+| Worker dies after commit, before acknowledgement | Decision, updated state, inbox and outputs | A redelivery finds the committed inbox identity and skips the handler. |
+| Attempts run out | One dead letter and a pending operation | Repair the cause and replay the original delivery. Other scopes can progress. Later commands for this scope wait. |
+
+The journal remains the admission record. The queue owns retries after handoff. Alert on the age of pending operations and dead letters. **Do not purge a pending command's dead letter** or change its identity. Restore the journal, queue and inbox to the same point in time. Keep lease-based publishers separate. Before changing relay modes, drain queued and pending work and stop old replicas, or start a new topic with a migration plan.
+
 ## Operate the queue
 
-- Call `Snapshot` to compare accepted and processed counts. Call `History(ctx, scope, after, limit)` with the previous page's last sequence to inspect up to 100 operations. `attempts` counts leases, including a publisher that crashed before sending. Times are Unix milliseconds. Use sequence numbers for order.
+- Call `Snapshot` to compare accepted and processed counts. Call `History(ctx, scope, after, limit)` with the previous page's last sequence to inspect up to 100 operations. In lease mode `attempts` counts leases, including a publisher that crashed before sending. In transactional mode it counts committed handoffs. Queue retries are separate. Times are Unix milliseconds. Use sequence numbers for order.
 - Watch for old pending commands and a rising attempt count. A worker returning an error indefinitely blocks only its own scope. Investigate invalid stored data and handler failures. Use `OnError` for relay failures. Keep request bodies and credentials out of logs.
-- The relay reserves only the next command in each scope and releases SQL locks before publishing. Another relay can take over when a lease expires. Keep clocks synchronized and choose a lease longer than normal delivery and decision latency.
-- The state transition is one SQL transaction. A callback can run again after a rollback. Keep it deterministic and free of network calls. An external email, transfer or deployment needs its own durable handoff and idempotent recipient. The existing `OutboxStore` middleware records outgoing handler messages separately.
+- With a separate broker the relay reserves only the next command in each scope and releases SQL locks before publishing. Another relay can take over when a lease expires. Keep clocks synchronized and choose a lease longer than normal delivery and decision latency.
+- The state transition is one SQL transaction. A callback can run again after a rollback. Keep it deterministic and free of network calls. An external email, transfer or deployment needs its own durable handoff and idempotent recipient. Only use `OutboxStore` with a separate nontransactional transport.
 - `Open` creates `protoflow_command_scopes` and `protoflow_commands`. Plan migrations, permissions, capacity, encryption and data retention before production use. Keys are hashed. Request data and decisions remain in SQL. Removing idempotency history changes replay behavior. No rows expire automatically.
 - Treat the topic as a versioned namespace. Keep JSON names and meanings compatible across every writer and reader. Changed object field order is safe. Arrays retain order. For an incompatible command or projection, drain and migrate existing rows or use a new versioned topic. Test with saved data from the old version.
 

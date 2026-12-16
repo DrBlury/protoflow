@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/drblury/protoflow/transport/postgres"
 )
 
 // Decision distinguishes a permanent business rejection from a transient
@@ -31,15 +33,34 @@ func (j *Journal[C, S]) Consume(ctx context.Context, m Message[C], decide func(*
 	if !keyPattern.MatchString(m.ID) || !scopePattern.MatchString(m.Scope) || m.Sequence <= 0 {
 		return Operation{}, ErrMismatch
 	}
+	if j.cfg.PostgresTransactions {
+		tx, ok := postgres.Tx(ctx)
+		if !ok {
+			return Operation{}, errors.New("journal: consume requires a PostgreSQL handler transaction")
+		}
+		return j.consume(ctx, tx, m, decide)
+	}
 	tx, err := j.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Operation{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	op, err := j.consume(ctx, tx, m, decide)
+	if err != nil {
+		return Operation{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Operation{}, err
+	}
+	j.signal()
+	return op, nil
+}
+
+func (j *Journal[C, S]) consume(ctx context.Context, tx postgres.SQL, m Message[C], decide func(*S, C) (Decision, error)) (Operation, error) {
 	var cursor int64
 	var data string
 	// Match admission's lock order. An unknown delivery cannot create a scope.
-	err = tx.QueryRowContext(ctx, j.bind(`UPDATE protoflow_command_scopes SET processed=processed
+	err := tx.QueryRowContext(ctx, j.bind(`UPDATE protoflow_command_scopes SET processed=processed
  WHERE topic=? AND scope=? RETURNING processed,projection`), j.cfg.Topic, m.Scope).Scan(&cursor, &data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Operation{}, ErrMismatch
@@ -62,14 +83,13 @@ func (j *Journal[C, S]) Consume(ctx context.Context, m Message[C], decide func(*
 		return Operation{}, err
 	}
 	op.DecidedAtMS = time.Now().UnixMilli()
-	if err = j.commit(ctx, tx, op, data); err != nil {
+	if err = j.save(ctx, tx, op, data); err != nil {
 		return Operation{}, err
 	}
-	j.signal()
 	return op, nil
 }
 
-func (j *Journal[C, S]) verify(ctx context.Context, tx *sql.Tx, m *Message[C]) (Operation, error) {
+func (j *Journal[C, S]) verify(ctx context.Context, tx postgres.SQL, m *Message[C]) (Operation, error) {
 	var stored string
 	row := tx.QueryRowContext(ctx, j.bind(`SELECT `+columns+`,payload FROM protoflow_commands
  WHERE topic=? AND id=?`), j.cfg.Topic, m.ID)
@@ -119,16 +139,13 @@ func transition[C, S any](data string, command C, decide func(*S, C) (Decision, 
 	return string(raw), nil
 }
 
-func (j *Journal[C, S]) commit(ctx context.Context, tx *sql.Tx, op Operation, data string) error {
-	_, err := tx.ExecContext(ctx, j.bind(`UPDATE protoflow_command_scopes SET processed=?, projection=?
- WHERE topic=? AND scope=?`), op.Sequence, data, j.cfg.Topic, op.Scope)
+func (j *Journal[C, S]) save(ctx context.Context, tx postgres.SQL, op Operation, data string) error {
+	var saved int
+	err := tx.QueryRowContext(ctx, j.bind(`UPDATE protoflow_command_scopes SET processed=?, projection=?
+ WHERE topic=? AND scope=? RETURNING 1`), op.Sequence, data, j.cfg.Topic, op.Scope).Scan(&saved)
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, j.bind(`UPDATE protoflow_commands SET state=?, outcome=?, reason=?,decided_ms=?
- WHERE topic=? AND id=?`), op.State, op.Outcome, op.Reason, op.DecidedAtMS, j.cfg.Topic, op.ID)
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
+	return tx.QueryRowContext(ctx, j.bind(`UPDATE protoflow_commands SET state=?, outcome=?, reason=?,decided_ms=?
+ WHERE topic=? AND id=? RETURNING 1`), op.State, op.Outcome, op.Reason, op.DecidedAtMS, j.cfg.Topic, op.ID).Scan(&saved)
 }

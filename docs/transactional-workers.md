@@ -77,6 +77,8 @@ return svc.Start(ctx)
 
 Use the callback's `ctx`, including on explicit `svc.PublishJSON(ctx, ...)` calls. Return every write or publish error. A new `sql.DB` connection or a new context bypasses the transaction. Finish all writes before returning. Do not retain the executor or launch background work from the callback. Raw handlers report success or failure by returning. Calling `Ack` or `Nack` on the isolated input rejects the attempt.
 
+If a durable command row already owns the claim, `svc.PostgresTransaction(ctx, fn)` can lock that row, update it and publish in the same commit. The callback must enforce its own uniqueness. For ordered changes, use the [transactional command journal](command-journal.md#run-replaceable-workers), which implements this protocol. For HTTP submissions use `PostgresRequest` so retries can retrieve a recorded response.
+
 ### How the outbox works
 
 `protoflow.inbox` stores one hashed identity, an input hash and an optional result. PostgreSQL serializes concurrent inserts on the identity. The winner executes the handler. A conflicting retry waits, then returns the committed result or runs after rollback. Different bytes under a committed key return `postgres.ErrConflict`. Delivery identity uses the physical topic and transport UUID, independent of pod and handler names. The delivery fingerprint covers the payload. Keep business inputs in that payload.

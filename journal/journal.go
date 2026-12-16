@@ -1,6 +1,7 @@
 // Package journal durably queues typed commands and applies them in order per
-// scope. The relay publishes a command again until its consumer commits a
-// decision. Delivery can repeat. The state transition commits at most once.
+// scope. A transactional PostgreSQL queue receives one committed handoff.
+// Other relays renew the handoff until a consumer commits a decision.
+// Delivery can repeat. The state transition commits at most once.
 package journal
 
 import (
@@ -26,8 +27,14 @@ const (
 type Config struct {
 	Dialect Dialect
 	Topic   string
+	// PostgresTransactions joins dispatch and processing to the native
+	// PostgreSQL queue. Run requires a transactional *protoflow.Service
+	// pointed at this journal's database and search path. A dead letter
+	// pauses only its own scope until it is replayed.
+	PostgresTransactions bool
 	// RetryAfter is the lease on a published but undecided command. A slow
 	// consumer can see duplicates after the lease expires. Default is 5 seconds.
+	// Leave it unset for PostgresTransactions, where the queue owns retries.
 	RetryAfter time.Duration
 	// OnError is called on the relay goroutine for transient failures.
 	// Avoid logging payloads, database credentials and connection strings.
@@ -100,6 +107,9 @@ func Open[C, S any](ctx context.Context, db *sql.DB, cfg Config) (*Journal[C, S]
 	}
 	if len(cfg.Topic) > 128 || !topicPattern.MatchString(cfg.Topic) {
 		return nil, errors.New("invalid command topic")
+	}
+	if cfg.PostgresTransactions && (cfg.Dialect != Postgres || cfg.RetryAfter != 0) {
+		return nil, errors.New("journal: transactional relay requires PostgreSQL and queue-managed retries (leave RetryAfter unset)")
 	}
 	if cfg.RetryAfter == 0 {
 		cfg.RetryAfter = 5 * time.Second

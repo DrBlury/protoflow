@@ -37,12 +37,28 @@ func (s *Service) configureInbox(ctx context.Context, deps ServiceDependencies) 
 	return nil
 }
 
+// PostgresTransactionsEnabled reports whether the service was constructed
+// with a transactional PostgreSQL transport in both directions.
+func (s *Service) PostgresTransactionsEnabled() bool { return s != nil && s.inbox != nil }
+
+// PostgresTransaction groups SQL and publications for an existing durable
+// claim. This has no automatic deduplication. Use PostgresRequest for ingress.
+func (s *Service) PostgresTransaction(ctx context.Context, fn func(context.Context) error) error {
+	if !s.PostgresTransactionsEnabled() {
+		return errors.New("protoflow: PostgresTransaction requires PostgreSQL transactions")
+	}
+	if err := s.Ready(ctx); err != nil {
+		return err
+	}
+	return s.inbox.Transact(ctx, fn)
+}
+
 // PostgresRequest commits an idempotency record, the callback's SQL writes
 // and publications in one transaction. Run only after authenticating the
 // caller. Scope the key to the caller and operation, and fingerprint all
 // effective inputs. Retry the original key on an ambiguous commit error.
 func (s *Service) PostgresRequest(ctx context.Context, scope, key string, input []byte, fn func(context.Context) ([]byte, error)) ([]byte, bool, error) {
-	if s == nil || s.inbox == nil {
+	if !s.PostgresTransactionsEnabled() {
 		return nil, false, errors.New("protoflow: enable PostgreSQL transactions to use PostgresRequest")
 	}
 	if err := s.Ready(ctx); err != nil {

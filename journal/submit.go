@@ -70,9 +70,9 @@ func (j *Journal[C, S]) lockScope(ctx context.Context, tx *sql.Tx, scope string)
 	}
 	// Acquire a write lock before reading either table, including on SQLite.
 	// No network I/O or business code runs inside this admission transaction.
-	_, err = tx.ExecContext(ctx, j.bind(`INSERT INTO protoflow_command_scopes(topic,scope,projection)
- VALUES(?,?,?) ON CONFLICT(topic,scope) DO UPDATE SET scope=excluded.scope`), j.cfg.Topic, scope, string(raw))
-	return err
+	var locked int
+	return tx.QueryRowContext(ctx, j.bind(`INSERT INTO protoflow_command_scopes(topic,scope,projection)
+ VALUES(?,?,?) ON CONFLICT(topic,scope) DO UPDATE SET scope=excluded.scope RETURNING 1`), j.cfg.Topic, scope, string(raw)).Scan(&locked)
 }
 
 func (j *Journal[C, S]) insert(ctx context.Context, tx *sql.Tx, scope, digest, payload string) (Operation, error) {
@@ -86,8 +86,9 @@ func (j *Journal[C, S]) insert(ctx context.Context, tx *sql.Tx, scope, digest, p
 	if err != nil {
 		return Operation{}, err
 	}
-	_, err = tx.ExecContext(ctx, j.bind(`INSERT INTO protoflow_commands(topic,scope,position,id,key_hash,payload,correlation_id,retry_ms,accepted_ms)
- VALUES(?,?,?,?,?,?,?,?,?)`), j.cfg.Topic, scope, op.Sequence, op.ID, digest, payload, op.CorrelationID, op.AcceptedAtMS, op.AcceptedAtMS)
+	var admitted int
+	err = tx.QueryRowContext(ctx, j.bind(`INSERT INTO protoflow_commands(topic,scope,position,id,key_hash,payload,correlation_id,retry_ms,accepted_ms)
+ VALUES(?,?,?,?,?,?,?,?,?) RETURNING 1`), j.cfg.Topic, scope, op.Sequence, op.ID, digest, payload, op.CorrelationID, op.AcceptedAtMS, op.AcceptedAtMS).Scan(&admitted)
 	return op, err
 }
 

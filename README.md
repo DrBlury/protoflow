@@ -120,7 +120,7 @@ In a generated service with operations enabled, choose **Open Live flow** in a [
 
 ### Handle competing writes
 
-When a client loses a response, a second submission can otherwise reserve stock twice. The optional [command journal](docs/command-journal.md) accepts an idempotency key, keeps per-scope order in SQLite or PostgreSQL and retries delivery until a worker commits the decision. [Run the journal service tests](journal/service_test.go) with `go test -race -v ./journal`.
+When a client loses a response, a second submission can otherwise reserve stock twice. The optional [command journal](docs/command-journal.md) accepts an idempotency key, keeps per-scope order in SQLite or PostgreSQL and retries delivery. With a [shared PostgreSQL queue](docs/command-journal.md#run-replaceable-workers), even a long period at zero workers leaves one queued copy per active scope. [Run the journal service tests](journal/service_test.go) with `go test -race -v ./journal`.
 
 ### Register a Protobuf handler
 

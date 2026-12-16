@@ -28,7 +28,8 @@ type work struct {
 }
 
 // Tx returns the current PostgreSQL transaction inside a transactional handler
-// or request. Use the supplied context for all writes. Do not retain it after return.
+// or request, or inside Transact. Use the supplied context for all writes.
+// Do not retain it after return.
 func Tx(ctx context.Context) (SQL, bool) {
 	w, ok := ctx.Value(transactionKey{}).(*work)
 	if !ok {
@@ -103,52 +104,77 @@ func (i *Inbox) apply(ctx context.Context, kind, scope, key string, input []byte
 	if scope == "" || key == "" || fn == nil {
 		return nil, false, errors.New("postgres: missing scope, key or callback")
 	}
-	if _, ok := Tx(ctx); ok {
-		return nil, false, errors.New("postgres: nested inbox transactions are not supported")
-	}
 	id := sha256.Sum256(fmt.Appendf(nil, "%q/%q/%q", kind, scope, key))
 	hash := sha256.Sum256(input)
+	var result []byte
+	var replay bool
+	err := i.Transact(ctx, func(ctx context.Context) error {
+		tx, _ := Tx(ctx)
+		var err error
+		result, replay, err = i.record(ctx, tx, id[:], hash[:], fn)
+		return err
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return result, replay, nil
+}
+
+// Transact joins SQL statements and queue inserts in a single transaction.
+// It supplies no idempotency key. Only use this for participants that lock
+// and update their own durable record, such as a command journal relay.
+func (i *Inbox) Transact(ctx context.Context, fn func(context.Context) error) error {
+	if fn == nil {
+		return errors.New("postgres: missing transaction callback")
+	}
+	if _, ok := Tx(ctx); ok {
+		return errors.New("postgres: nested inbox transactions are not supported")
+	}
 	select {
 	case i.queue.slots <- struct{}{}:
 		defer func() { <-i.queue.slots }()
 	case <-ctx.Done():
-		return nil, false, ctx.Err()
+		return ctx.Err()
 	}
 	tx, err := i.queue.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
-		return nil, false, err
+		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := fn(context.WithValue(ctx, transactionKey{}, &work{owner: i.queue, tx: tx})); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (i *Inbox) record(ctx context.Context, tx SQL, id, hash []byte, fn func(context.Context) ([]byte, error)) ([]byte, bool, error) {
 	// A competing insert waits for the winner. READ COMMITTED gives the
 	// subsequent SELECT a fresh snapshot after that transaction finishes.
 	// #nosec G201 -- validated schema, values bound below.
 	claim := fmt.Sprintf("INSERT INTO %s.inbox (identity_hash,input_hash) VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING 1", i.queue.config.SchemaName)
 	var inserted int
-	err = tx.QueryRowContext(ctx, claim, id[:], hash[:]).Scan(&inserted)
+	err := tx.QueryRowContext(ctx, claim, id, hash).Scan(&inserted)
 	if errors.Is(err, sql.ErrNoRows) {
-		return i.previous(ctx, tx, id[:], hash[:])
+		return i.previous(ctx, tx, id, hash)
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	result, err := fn(context.WithValue(ctx, transactionKey{}, &work{owner: i.queue, tx: tx}))
+	result, err := fn(ctx)
 	if err != nil {
 		return nil, false, err
 	}
 	if result != nil {
 		// #nosec G201 -- schema identifier validated when opening the transport.
 		stmt := fmt.Sprintf("UPDATE %s.inbox SET result=$2 WHERE identity_hash=$1 RETURNING 1", i.queue.config.SchemaName)
-		if err = tx.QueryRowContext(ctx, stmt, id[:], result).Scan(&inserted); err != nil {
+		if err = tx.QueryRowContext(ctx, stmt, id, result).Scan(&inserted); err != nil {
 			return nil, false, err
 		}
-	}
-	if err = tx.Commit(); err != nil {
-		return nil, false, err
 	}
 	return result, false, nil
 }
 
-func (i *Inbox) previous(ctx context.Context, tx *sql.Tx, id, hash []byte) ([]byte, bool, error) {
+func (i *Inbox) previous(ctx context.Context, tx SQL, id, hash []byte) ([]byte, bool, error) {
 	var old, result []byte
 	// #nosec G201 -- validated schema, key bound separately.
 	q := fmt.Sprintf("SELECT input_hash,result FROM %s.inbox WHERE identity_hash=$1", i.queue.config.SchemaName)
