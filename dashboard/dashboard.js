@@ -328,6 +328,10 @@
     const unavailable =
       off || (tab === "dead-letters" && capability === "flow");
     const overview = tab === "overview";
+    $("gate-title").textContent =
+      tab === "stream" && correlation
+        ? "Unlock to follow this request"
+        : "Unlock message activity";
     $("inactive").hidden = !unavailable;
     $("replay-guide").hidden = tab !== "dead-letters";
     $("token").setAttribute(
@@ -428,7 +432,12 @@
       $("trace").value = correlation;
       return;
     }
-    correlation = id.trim();
+    selectRequest(id.trim());
+    if (tab !== "stream") location.hash = "stream";
+    else refresh(true);
+  }
+  function selectRequest(id) {
+    correlation = id;
     $("trace").value = correlation;
     events = visible = [];
     $("events").replaceChildren();
@@ -438,9 +447,7 @@
     $("export").disabled = true;
     $("reset").hidden = !correlation;
     $("eventSearch").value = $("kind").value = "";
-    const stream = tab === "stream";
-    if (!stream) location.hash = "stream";
-    else refresh(true);
+    $("tracing").hidden = true;
   }
   $("correlate").onsubmit = (e) => {
     e.preventDefault();
@@ -1276,6 +1283,16 @@
     }
   }
   function navigate() {
+    // Consume a short, public request ID once. Keep the fragment out of
+    // subsequent navigation and require ordinary read access before lookup.
+    // The limit is below the minimum length of any operations token.
+    let invalidLink = false;
+    if (location.hash.startsWith("#stream/")) {
+      const id = location.hash.slice("#stream/".length);
+      history.replaceState(null, "", "#stream");
+      invalidLink = !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,30}$/.test(id);
+      selectRequest(invalidLink ? "" : id);
+    }
     tab =
       { "#stream": "stream", "#dead-letters": "dead-letters" }[location.hash] ||
       "overview";
@@ -1291,6 +1308,9 @@
     $("opHint").textContent = stream
       ? "Follow one request across publishers and handlers."
       : "Inspect failed deliveries and replay one message at a time.";
+    if (invalidLink)
+      $("opHint").textContent =
+        "This link has an invalid request ID. Choose a recent request or enter its ID in Live flow.";
     showAccess();
     message("");
     $("clock").textContent = "Waiting for data";

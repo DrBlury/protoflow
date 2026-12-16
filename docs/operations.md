@@ -55,6 +55,14 @@ In **Live flow**, unlock with a read credential. Choose any card under **Follow 
 
 Use **Clear** to switch requests. A search or event filter hides the cards until you clear it. To find an older entry in the window, enter a known correlation ID and choose **Follow**. The first HTTP request ID in Hatch identifies the submission. On an idempotent retry, use the original submission ID. After a restart a SQL queue can still contain the failed message even when its timeline has gone.
 
+### Open a request from another tool
+
+For a known dashboard, append `/#stream/parcel-1001` to its origin, replacing `parcel-1001` with the public correlation ID. Hatch can open the same view from its local API explorer. Unlock with a read token. **Clear** returns to the recent list.
+
+Use only non-sensitive IDs. The fragment accepts 1–31 ASCII letters, digits, dots, underscores or hyphens, beginning with a letter or digit. Longer IDs still work through the **Correlation ID** field. The dashboard replaces the fragment with `#stream` and makes the filtered events request after authentication. The link can appear in browser history or copied text. The authenticated request includes the ID in its query. Never put tokens or payload data in a link. Locking or reloading clears the selection.
+
+### Explain access to operators
+
 For your own application, provide contextual help when registering the dashboard. The strings are public and rendered as plain text. Supply instructions and variable names only. Keep credentials and internal addresses out of the guide.
 
 ```go

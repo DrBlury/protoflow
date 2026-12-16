@@ -505,11 +505,35 @@ async function visit(t, browser, binary, name, width, scheme) {
   assert.equal((await p.content()).includes(token), false);
   assert.equal((await p.content()).includes(reader), false);
   assert.equal(await get("backlogs").innerText(), "");
+  // A local explorer can preselect the original submission. Consume its
+  // link once, without fetching or exposing event data while locked.
+  const atLock = protectedReads;
+  await p.goto(origin + "/#stream/parcel-1001");
+  await get("gate-title").filter({ hasText: "this request" }).waitFor();
+  assert.equal(new URL(p.url()).hash, "#stream");
+  assert.equal(protectedReads, atLock);
+  await capture(p, "linked", tag);
+  await unlock(reader);
+  await get("flowTitle").filter({ hasText: "timeline" }).waitFor();
+  assert.equal(await get("trace").inputValue(), "parcel-1001");
+  await p.locator("#events .replayed").first().waitFor();
+  await click("lock");
+  assert.equal(await get("trace").inputValue(), "");
+  assert.equal(await get("events").innerText(), "");
+  assert.equal(await get("gate-title").textContent(), "Unlock message activity");
+  assert.equal(replays, 2);
   const before = protectedReads;
+  for (const bad of ["/bad", "ab%20cd", "a".repeat(32), "a?extra=1"]) {
+    await p.goto(origin + "/#stream/" + bad);
+    await p.waitForFunction(() => location.hash === "#stream");
+    assert.match(await get("opHint").innerText(), /invalid request ID/);
+    assert.equal(await get("trace").inputValue(), "");
+  }
   // Simulate deployment configurations on the same dashboard. A deep link
   // must not prompt for credentials that this service cannot use.
   hint = "off";
-  await p.reload();
+  await p.goto(origin);
+  await p.goto(origin + "/#stream/parcel-1001");
   await get("inactive-title")
     .filter({ hasText: "Only handler statistics" })
     .waitFor();

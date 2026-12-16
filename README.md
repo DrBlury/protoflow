@@ -107,7 +107,7 @@ If the API and worker share a service, [`svc.PublishCheckedJSON`](docs/http-to-e
 
 Use `RegisterJSONHandler` for this payload. A handler can read the ID from `evt.CorrelationID()` or `protoflow.CorrelationIDFromContext(ctx)`. Passing its context to `PublishProto` or `PublishData` carries the same ID into a protobuf message or CloudEvent. [Compare payload contracts](docs/http-to-events.md#choose-a-payload-contract).
 
-In a generated service with operations enabled, use the HTTP explorer’s **Copy trace command** to look up that submission in the terminal. The [HTTP guide](docs/http-to-events.md) follows the ID to a consumer and a stored receipt.
+In a generated service with operations enabled, choose **Open Live flow** in a [linked local explorer](docs/operations.md#open-a-request-from-another-tool) or use **Copy trace command** to follow the submission in a terminal. The [HTTP guide](docs/http-to-events.md) follows the ID to a consumer and a stored receipt.
 
 ### Handle competing writes
 
