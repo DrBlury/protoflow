@@ -47,6 +47,53 @@ func transientQueues(t *testing.T) (*Transport, *Transport) {
 	return open(), open()
 }
 
+func TestDeliveryKeyRetriedAcrossWorkers(t *testing.T) {
+	a, b := transientQueues(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	first, err := a.OpenInbox(ctx)
+	require.NoError(t, err)
+	other, err := b.OpenInbox(ctx)
+	require.NoError(t, err)
+	_, err = DeliveryKey(ctx, "invoice.create")
+	require.Error(t, err)
+	_, _, err = first.Request(ctx, "invoices", "test", nil, func(ctx context.Context) ([]byte, error) {
+		_, err := DeliveryKey(ctx, "invoice.create")
+		require.Error(t, err)
+		return nil, nil
+	})
+	require.NoError(t, err)
+	var keys []string
+	fault := errors.New("response lost")
+	attempt := func(box *Inbox, topic, id string, fail error) {
+		t.Helper()
+		dup, err := box.Consume(ctx, topic, message.NewMessage(id, []byte("payload")), func(ctx context.Context) error {
+			_, err := DeliveryKey(ctx, " ")
+			require.Error(t, err)
+			key, err := DeliveryKey(ctx, "invoice.create")
+			require.NoError(t, err)
+			require.Regexp(t, "^pf1_[0-9a-f]{64}$", key)
+			notify, err := DeliveryKey(ctx, "invoice.notify")
+			require.NoError(t, err)
+			require.NotEqual(t, notify, key)
+			keys = append(keys, key)
+			return fail
+		})
+		require.ErrorIs(t, err, fail)
+		require.False(t, dup)
+	}
+	attempt(first, "orders", "work-1", fault)
+	attempt(other, "orders", "work-1", nil)
+	attempt(other, "orders", "work-2", nil)
+	attempt(first, "other", "work-1", nil)
+	require.Len(t, keys, 4)
+	require.Equal(t, keys[0], keys[1])
+	require.NotEqual(t, keys[0], keys[2])
+	require.NotEqual(t, keys[0], keys[3])
+	// Changing this protocol would break retries across rolling upgrades.
+	require.Equal(t, "pf1_d7e13e24504083c7e5ce59ef23784075314881c4c1c96923d5d8d937307f82fe", keys[0])
+}
+
 func TestPoolReservationAndCancellation(t *testing.T) {
 	q, _ := transientQueues(t)
 	require.Equal(t, 3, q.GetDB().Stats().MaxOpenConnections)

@@ -85,6 +85,24 @@ If a durable command row already owns the claim, `svc.PostgresTransaction(ctx, f
 
 The **outbox is the queue**. Protoflow writes returned messages directly into `protoflow.messages` in the transaction, including all routed outputs. Consumers on those topics are the delivery workers. A second publisher or a scan of a log table is unnecessary. A topic without a consumer retains pending rows. There is no automatic forwarding to another broker.
 
+## Retry an external action
+
+A payment or a webhook can commit at the recipient while your worker is still waiting for its reply. Put each action on a dedicated output topic in the original SQL transaction. Give that topic a separate consumer. A remote outage can then delay the action without rolling back unrelated local work.
+
+In that consumer, derive a stable provider key from the **incoming delivery**. The provider must store the key with its effect, reject changed input, and keep it long enough for recovery and manual replay. Confirm its documented key length and character limits. Protoflow produces 68 ASCII characters. If the recipient cannot deduplicate, use a unique business reference plus reconciliation or human review before retrying an ambiguous result.
+
+```go
+key, err := postgres.DeliveryKey(ctx, "shipping/merchant-27/reserve")
+if err != nil {
+    return err
+}
+req.Header.Set("Idempotency-Key", key)
+```
+
+Construct the request from the original durable payload. Use a configured HTTPS destination, short deadlines and a client that rejects redirects. Return errors for failed or ambiguous attempts. Do not include an attempt count, new timestamps or random fields in the request. Repeating the same topic, UUID and action yields the same key across process death, queue retries and native SQL replay. Use distinct action names for distinct calls. For a batch, include the stable item identity.
+
+This helper requires a transactional consumer. It returns an error during an HTTP admission, outside a handler or with a blank action. A new message UUID produces a different key, even with the same correlation ID. For deduplication across *new* submissions use a stable domain operation ID. The [compatibility test](../transport/postgres/work_test.go) pins the key format across upgrades. The key provides no authentication. Keep the provider credential separate.
+
 ## Make client retries safe
 
 Run a copy of the same service with `PublishOnly: true` for HTTP ingress. Register the same handlers to keep input checks and queue visibility. This copy takes no work. Keep at least one API replica when scaling workers to zero.

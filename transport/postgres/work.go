@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ThreeDotsLabs/watermill/message"
 )
@@ -21,6 +22,25 @@ type SQL interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
+// DeliveryKey derives a stable idempotency key for one external action
+// from the delivery's topic and transport UUID. Use a constant action name
+// scoped to the service, tenant, recipient and operation. Never use a pod
+// name, attempt counter, timestamp or correlation ID. A recipient must
+// atomically deduplicate this key with its own effect through the retry window.
+// A newly published message with a different UUID is a new delivery.
+func DeliveryKey(ctx context.Context, action string) (string, error) {
+	if ctx == nil || strings.TrimSpace(action) == "" {
+		return "", errors.New("postgres: delivery context and stable action are required")
+	}
+	id, ok := ctx.Value(deliveryIdentity{}).([sha256.Size]byte)
+	if !ok {
+		return "", errors.New("postgres: delivery key requires a transactional consumer")
+	}
+	sum := sha256.Sum256(fmt.Appendf(nil, "protoflow/v1/%x/%q", id, action))
+	return fmt.Sprintf("pf1_%x", sum), nil
+}
+
+type deliveryIdentity struct{}
 type transactionKey struct{}
 type work struct {
 	owner *Transport
@@ -106,6 +126,9 @@ func (i *Inbox) apply(ctx context.Context, kind, scope, key string, input []byte
 	}
 	id := sha256.Sum256(fmt.Appendf(nil, "%q/%q/%q", kind, scope, key))
 	hash := sha256.Sum256(input)
+	if kind == "delivery" {
+		ctx = context.WithValue(ctx, deliveryIdentity{}, id)
+	}
 	var result []byte
 	var replay bool
 	err := i.Transact(ctx, func(ctx context.Context) error {
