@@ -65,6 +65,10 @@ type Config struct {
 	// Example: "postgres://user:password@localhost:5432/dbname?sslmode=disable"
 	PostgresURL string
 
+	// PostgresMaxOpenConns limits the native queue pool per process. Zero
+	// uses the default of 10. Transactional work reserves two connections.
+	PostgresMaxOpenConns int
+
 	// PoisonQueue receives messages that cannot be processed even after retries.
 	PoisonQueue string
 
@@ -130,6 +134,7 @@ func (c *Config) GetHTTPPublisherURL() string   { return c.HTTPPublisherURL }
 func (c *Config) GetIOFile() string             { return c.IOFile }
 func (c *Config) GetSQLMaxDeliver() int         { return c.SQLMaxDeliver }
 func (c *Config) GetSQLiteFile() string         { return c.SQLiteFile }
+func (c *Config) GetPostgresMaxOpenConns() int  { return c.PostgresMaxOpenConns }
 func (c *Config) GetPostgresURL() string        { return c.PostgresURL }
 func (c *Config) GetAWSRegion() string          { return c.AWSRegion }
 func (c *Config) GetAWSAccountID() string       { return c.AWSAccountID }
@@ -242,6 +247,9 @@ func (c *Config) validateTransport() []error {
 	case "postgres", "postgresql":
 		if c.PostgresURL == "" {
 			return []error{errors.New("postgres: URL is required")}
+		}
+		if _, err := transport.PostgresPoolSize(c); err != nil {
+			return []error{err}
 		}
 	case "aws":
 		if c.AWSRegion == "" {

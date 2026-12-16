@@ -9,6 +9,17 @@ import (
 	"time"
 )
 
+func TestPostgresPool(t *testing.T) {
+	for _, driver := range []string{"postgres", "postgresql"} {
+		for _, n := range []int{-1, 0, 1, 2, 3, 5, 1024, 1025} {
+			c := Config{PubSubSystem: driver, PostgresURL: "postgres://localhost/example", PostgresMaxOpenConns: n}
+			if (c.Validate() == nil) != (n == 0 || n >= 3 && n <= 1024) || c.GetPostgresMaxOpenConns() != n {
+				t.Errorf("driver %s limit %d: %v", driver, n, c.Validate())
+			}
+		}
+	}
+}
+
 func TestSQLDeliveryLimit(t *testing.T) {
 	for _, driver := range []string{"sqlite", "postgres", "postgresql"} {
 		for _, n := range []int{-1, 0, 1, 2, 16, 17} {

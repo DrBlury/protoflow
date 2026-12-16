@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/ThreeDotsLabs/watermill/message"
 )
@@ -48,6 +47,10 @@ type Inbox struct{ queue *Transport }
 // The queue is the transactional outbox. Its normal pollers deliver committed
 // rows, so no dual write or second forwarding daemon is needed.
 func (t *Transport) OpenInbox(ctx context.Context) (*Inbox, error) {
+	if t.config.MaxOpenConns < 3 {
+		return nil, errors.New("postgres: transactional work requires at least three open connections")
+	}
+
 	// #nosec G201 -- newTransport validates the identifier.
 	ddl := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s.inbox (
   identity_hash BYTEA PRIMARY KEY,
@@ -218,11 +221,4 @@ func (t *Transport) leave() {
 	if t.draining != nil && t.inFlight == 0 {
 		close(t.draining)
 	}
-}
-
-// Use one advisory lock across every replica creating this schema.
-func (t *Transport) bootstrap(ddl string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	return t.install(ctx, ddl)
 }

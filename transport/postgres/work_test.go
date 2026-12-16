@@ -39,12 +39,27 @@ func transientQueues(t *testing.T) (*Transport, *Transport) {
 		require.NoError(t, err)
 	})
 	open := func() *Transport {
-		tr, err := New(Config{ConnectionString: address, SchemaName: schema, PollInterval: 10 * time.Millisecond}, watermill.NopLogger{})
+		tr, err := New(Config{ConnectionString: address, SchemaName: schema, MaxOpenConns: 3, PollInterval: 10 * time.Millisecond}, watermill.NopLogger{})
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, tr.Close()) })
 		return tr
 	}
 	return open(), open()
+}
+
+func TestPoolReservationAndCancellation(t *testing.T) {
+	q, _ := transientQueues(t)
+	require.Equal(t, 3, q.GetDB().Stats().MaxOpenConnections)
+	require.Equal(t, 1, cap(q.slots))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := newTransport(ctx, q.config, watermill.NopLogger{}, 1)
+	require.ErrorIs(t, err, context.Canceled)
+	small, err := New(Config{ConnectionString: q.config.ConnectionString, SchemaName: q.config.SchemaName, MaxOpenConns: 2}, watermill.NopLogger{})
+	require.NoError(t, err)
+	defer small.Close()
+	_, err = small.OpenInbox(t.Context())
+	require.ErrorContains(t, err, "at least three")
 }
 
 func TestInboxCompetingTransactions(t *testing.T) {

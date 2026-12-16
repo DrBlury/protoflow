@@ -40,15 +40,20 @@ func Register() {
 
 // Build creates a new PostgreSQL transport.
 func Build(ctx context.Context, cfg transport.Config, logger watermill.LoggerAdapter) (transport.Transport, error) {
+	size, err := transport.PostgresPoolSize(cfg)
+	if err != nil {
+		return transport.Transport{}, err
+	}
 	config := Config{
 		ConnectionString: cfg.GetPostgresURL(),
+		MaxOpenConns:     size,
 	}
 
 	maxDeliver, err := transport.SQLDeliveryLimit(cfg)
 	if err != nil {
 		return transport.Transport{}, err
 	}
-	t, err := newTransport(config, logger, maxDeliver)
+	t, err := newTransport(ctx, config, logger, maxDeliver)
 	if err != nil {
 		return transport.Transport{}, err
 	}
@@ -128,10 +133,10 @@ var schemaIdentifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$]{0,62}$`)
 
 // New creates a new PostgreSQL-based transport.
 func New(cfg Config, logger watermill.LoggerAdapter) (*Transport, error) {
-	return newTransport(cfg, logger, 0)
+	return newTransport(context.Background(), cfg, logger, 0)
 }
 
-func newTransport(cfg Config, logger watermill.LoggerAdapter, maxDeliver int) (*Transport, error) {
+func newTransport(parent context.Context, cfg Config, logger watermill.LoggerAdapter, maxDeliver int) (*Transport, error) {
 	if cfg.ConnectionString == "" {
 		return nil, fmt.Errorf("PostgreSQL connection string is required")
 	}
@@ -153,7 +158,9 @@ func newTransport(cfg Config, logger watermill.LoggerAdapter, maxDeliver int) (*
 	db.SetMaxIdleConns(cfg.MaxIdleConns)
 	db.SetConnMaxLifetime(5 * time.Minute)
 
-	if err := db.Ping(); err != nil {
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to connect to PostgreSQL: %w", err)
 	}
@@ -168,7 +175,7 @@ func newTransport(cfg Config, logger watermill.LoggerAdapter, maxDeliver int) (*
 		slots: make(chan struct{}, max(1, cfg.MaxOpenConns-2)),
 	}
 
-	if err := t.initSchema(); err != nil {
+	if err := t.initSchema(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to initialize schema: %w", err)
 	}
@@ -176,7 +183,7 @@ func newTransport(cfg Config, logger watermill.LoggerAdapter, maxDeliver int) (*
 	return t, nil
 }
 
-func (t *Transport) initSchema() error {
+func (t *Transport) initSchema(ctx context.Context) error {
 	// #nosec G201 -- newTransport validates the identifier.
 	schema := fmt.Sprintf(`
 	CREATE SCHEMA IF NOT EXISTS %[1]s;
@@ -216,7 +223,7 @@ func (t *Transport) initSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_dlq_failed_at ON %[1]s.dead_letter_queue(failed_at);
 	`, t.config.SchemaName)
 
-	return t.bootstrap(schema)
+	return t.install(ctx, schema)
 }
 
 // Publish publishes messages to the specified topic.
