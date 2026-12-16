@@ -125,7 +125,7 @@ Authenticated replay requests emit an info-level `Dead-letter replay` record wit
 
 Replay preserves the message ID, body, metadata and correlation. It resets the transport retry count. A failed transfer leaves the dead letter in place. If two operators select the same row, only one can move it. Retrying after a lost response may return 404. Refresh the queue and trace before acting again. There is no bulk replay, retarget or purge route.
 
-These identity guarantees apply to `ReplayDeadLetter` and the protected HTTP route. The older transport methods `ReplayDLQMessage` and `ReplayAllDLQ` create new message IDs. On SQLite a second `ReplayDLQMessage` call on an already removed row now returns `sql.ErrNoRows`.
+Use `ReplayDeadLetter` or the protected HTTP route to preserve identity on either SQL transport. The older `ReplayDLQMessage` and `ReplayAllDLQ` methods behave differently across transports. [PostgreSQL preserves the original message ID](../transport/postgres/work_test.go) so a committed inbox entry can suppress a duplicate effect. [SQLite appends a replay suffix](../transport/sqlite/sqlite.go) and returns `sql.ErrNoRows` on a second `ReplayDLQMessage` call for a removed row. These older methods do not check a reviewed revision.
 
 | Status | What to check |
 | --- | --- |

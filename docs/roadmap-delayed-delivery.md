@@ -1,247 +1,69 @@
-# Roadmap: Delayed Delivery
+# Delayed delivery
 
-This document outlines the delayed delivery capabilities across protoflow transports and the roadmap for improvements.
+Use a delay when a message should become eligible later. Delays do not reserve execution time. Backlog, lease recovery, unavailable workers and a cold start can postpone processing.
 
-## Current Status
+## Current status
 
-| Transport | Delay Support | Implementation | Max Delay |
-|-----------|---------------|----------------|-----------|
-| SQLite | ✅ Native | `available_at` column | Unlimited |
-| PostgreSQL | ✅ Native | `scheduled_at` column | Unlimited |
-| NATS JetStream | ✅ Native | NAK with delay | Unlimited |
-| AWS SQS | ✅ Native | DelaySeconds | 15 minutes |
-| RabbitMQ | ✅ Native | TTL + DLX or plugin | Varies |
-| Kafka | ❌ Emulated | Application-level | N/A |
-| NATS Core | ❌ Not supported | N/A | N/A |
-| Channel | ❌ Not supported | N/A | N/A |
+| Path | How a delivery becomes eligible | What to check |
+| --- | --- | --- |
+| [PostgreSQL](../transport/postgres/postgres.go) | The publisher writes `available_at` using the database clock. Workers claim due rows with an expired or absent lease. | All replicas need the same durable database. A long publishing transaction can outlast the requested delay. |
+| [SQLite](../transport/sqlite/sqlite.go) | The adapter computes `available_at` using the publishing process clock. | Keep the SQLite file across restarts. |
+| [NATS JetStream](../transport/jetstream/jetstream.go) | The publisher derives `pf_delay_until` from `pf_delay_ms`. An early delivery requests redelivery for the remaining time. | Check clock skew, stream retention and delivery limits. |
+| [AWS](../transport/aws/aws.go) and [RabbitMQ](../transport/rabbitmq/rabbitmq.go) | The [registry](transport-capabilities.md) declares backend support. The generic publication path does not provision a delay queue or translate `pf_delay_ms` into a broker timer. | Provision and verify a broker-specific route or use a separate scheduler before depending on delivery time. |
+| Channel, file I/O, HTTP, Kafka and Core NATS | These adapters declare no delay support. | Schedule elsewhere. A successful publish can lead to immediate processing. |
 
 ## Usage
 
 ### Using PublishEventAfter
 
-```go
-// Publish with delay
-evt := protoflow.NewCloudEvent("notification.send", "notification-service", data)
-err := svc.PublishEventAfter(ctx, evt, 5*time.Minute)
-```
-
-### Using pf_delay_ms Extension
+With a running service configured for one of the implemented paths, publish a reminder as a CloudEvent.
 
 ```go
-evt := protoflow.NewCloudEvent("reminder.send", "reminder-service", data)
-protoflow.SetDelay(&evt, 24*time.Hour)
-err := svc.PublishEvent(ctx, evt)
+evt := protoflow.NewCloudEvent("reminder.send", "orders", map[string]string{"order_id": "4711"})
+if err := svc.PublishEventAfter(ctx, evt, 5*time.Minute); err != nil {
+    return err
+}
 ```
 
-### Using Metadata (Legacy)
+The [publisher](../internal/runtime/cloudevents_api.go) sets a positive delay on a copy of the event. It can publish even when the adapter ignores the delay. Check support for the chosen path before publishing work that must never arrive early. Use a fresh event when a previous one already has delay metadata.
 
-```go
-msg := message.NewMessage(protoflow.CreateULID(), payload)
-msg.Metadata["protoflow_delay"] = "5m"
-err := svc.Publish(ctx, "topic", msg)
-```
+### Using the delay extension
 
-## Transport Implementations
+`protoflow.SetDelay(&evt, 5*time.Minute)` followed by `svc.PublishEvent(ctx, evt)` stores the same delay in the envelope. [The extension](../internal/runtime/cloudevents/extensions.go) uses whole milliseconds. A positive value below one millisecond becomes zero. `pf_next_attempt_at` by itself does not schedule an SQL delivery.
 
-### SQLite
+### Using raw message metadata
 
-Messages are stored with an `available_at` timestamp:
+Set the key **before** calling `svc.Publish`. The SQL transports parse a Go duration. JetStream reads decimal milliseconds.
+
+| Adapter | Metadata for a five-minute delay |
+| --- | --- |
+| SQLite or PostgreSQL | `msg.Metadata.Set("protoflow_delay", "5m")` |
+| NATS JetStream | `msg.Metadata.Set("pf_delay_ms", "300000")` |
+
+Both metadata values are produced by the CloudEvents conversion for a positive whole-millisecond delay. Invalid raw SQL delay text can result in immediate delivery. Validate durations at the boundary.
+
+## PostgreSQL
+
+To inspect the default schema without returning payloads, use a read-only connection with the appropriate grants.
 
 ```sql
-CREATE TABLE messages (
-    id INTEGER PRIMARY KEY,
-    uuid TEXT NOT NULL,
-    topic TEXT NOT NULL,
-    payload BLOB NOT NULL,
-    available_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    -- ...
-);
-
--- Only fetch available messages
-SELECT * FROM messages
-WHERE status = 'pending'
-AND available_at <= CURRENT_TIMESTAMP;
+SELECT topic, count(*) AS scheduled, min(available_at) AS next_due
+FROM protoflow.messages
+WHERE status = 'pending' AND available_at > statement_timestamp()
+GROUP BY topic
+ORDER BY next_due;
 ```
 
-### PostgreSQL
+This includes future retries. An empty result can coexist with a backlog of already-due work. Check pending age, outstanding leases and dead letters separately. [The lease test](../transport/postgres/lease_test.go) checks the actual database timestamps, including the rounding of sub-microsecond raw delays.
 
-Similar to SQLite with optimized indexing:
+## Retries and replacement workers
 
-```sql
-CREATE TABLE protoflow_messages (
-    id BIGSERIAL PRIMARY KEY,
-    topic VARCHAR(255) NOT NULL,
-    payload JSONB NOT NULL,
-    scheduled_at TIMESTAMPTZ DEFAULT NOW(),
-    -- ...
-);
+An initial delivery delay and a failed delivery are separate policies. A [transactional PostgreSQL handler](transactional-workers.md) returns an error to roll back the attempt. The SQL delivery policy controls retries. A CloudEvents retry hint cannot commit partial work or override that policy. If the worker dies before recording the outcome, another worker can claim the input after the lease expires.
 
-CREATE INDEX idx_scheduled ON protoflow_messages(topic, scheduled_at)
-WHERE status = 'pending';
-```
-
-### NATS JetStream
-
-Uses NAK with delay for redelivery:
-
-```go
-// In consumer
-if !isReady(msg) {
-    msg.NakWithDelay(remainingDelay)
-    continue
-}
-```
-
-Alternatively, use message headers:
-
-```go
-headers := nats.Header{}
-headers.Set("pf_delay_until", strconv.FormatInt(delayUntil, 10))
-```
-
-### AWS SQS
-
-Uses SQS DelaySeconds (limited to 15 minutes):
-
-```go
-_, err := sqsClient.SendMessage(ctx, &sqs.SendMessageInput{
-    QueueUrl:     &queueURL,
-    MessageBody:  &body,
-    DelaySeconds: int32(delay.Seconds()),
-})
-```
-
-For delays > 15 minutes, use scheduled Lambda or Step Functions.
-
-### RabbitMQ
-
-Two approaches:
-
-**Option 1: Delayed Message Exchange Plugin**
-
-```go
-// Requires rabbitmq_delayed_message_exchange plugin
-headers := amqp.Table{
-    "x-delay": int64(delay.Milliseconds()),
-}
-```
-
-**Option 2: Per-Message TTL**
-
-```go
-// Publish to delay queue with TTL, DLX routes to target
-publishing := amqp.Publishing{
-    Expiration: strconv.FormatInt(delay.Milliseconds(), 10),
-    // ...
-}
-```
+Use stable identities for repeatable work. Review [the crash boundaries](transactional-workers.md#what-survives-a-crash) and [operator recovery procedure](operations.md#recover-a-delivery) before enabling replay.
 
 ## Roadmap
 
-### Phase 1: Current (v1.x)
+A persistent calendar scheduler, cancellation, rescheduling, recurring jobs and a dedicated scheduled-job console would require additional work. For a deadline that changes after submission, persist the current business decision and check it again inside the handler before applying the effect.
 
-- [x] SQLite delayed delivery
-- [x] PostgreSQL delayed delivery
-- [x] NATS JetStream delayed delivery
-- [x] CloudEvents `pf_delay_ms` extension
-- [x] `PublishEventAfter` API
-
-### Phase 2: Enhanced (v2.x)
-
-- [ ] AWS SQS delayed delivery integration
-- [ ] RabbitMQ delayed message exchange support
-- [ ] Kafka delay emulation via compacted topics
-- [ ] Scheduled job API for long delays
-
-```go
-// Proposed API for scheduled jobs
-svc.Schedule(ctx, "notification.send", data, time.Date(2024, 12, 25, 0, 0, 0, 0, time.UTC))
-```
-
-### Phase 3: Advanced (v3.x)
-
-- [ ] Cron-style recurring events
-- [ ] Cancel/reschedule delayed events
-- [ ] Delay queue management UI
-- [ ] Metrics for delayed message visibility
-
-```go
-// Proposed API for recurring events
-svc.ScheduleRecurring(ctx, "report.generate", data, "0 9 * * MON")
-
-// Cancel a scheduled event
-svc.CancelScheduled(ctx, eventID)
-```
-
-## Best Practices
-
-### 1. Check Transport Capabilities
-
-```go
-caps := svc.GetTransportCapabilities()
-if !caps.SupportsDelay {
-    // Use external scheduler or warn
-    log.Warn("Transport doesn't support delay, using immediate delivery")
-}
-```
-
-### 2. Handle Long Delays
-
-For delays longer than transport limits:
-
-```go
-const maxSQSDelay = 15 * time.Minute
-
-func publishWithDelay(svc *protoflow.Service, evt protoflow.Event, delay time.Duration) error {
-    if delay > maxSQSDelay {
-        // Store in database and use scheduler
-        return scheduleForLater(evt, time.Now().Add(delay))
-    }
-    return svc.PublishEventAfter(ctx, evt, delay)
-}
-```
-
-### 3. Idempotent Handlers
-
-Delayed messages may be delivered multiple times:
-
-```go
-svc.ConsumeEvents("reminder.send", func(ctx context.Context, evt protoflow.Event) error {
-    // Check if already processed
-    if isProcessed(evt.ID) {
-        return protoflow.ErrSkip
-    }
-
-    // Process and mark as done
-    if err := process(evt); err != nil {
-        return err
-    }
-
-    return markProcessed(evt.ID)
-})
-```
-
-### 4. Monitor Delay Queues
-
-Track delayed message metrics:
-
-```go
-// Prometheus metrics
-delayedMessagesGauge.WithLabelValues(topic).Set(float64(count))
-delayHistogram.WithLabelValues(topic).Observe(delay.Seconds())
-```
-
-## Known Limitations
-
-| Transport | Limitation | Workaround |
-|-----------|------------|------------|
-| AWS SQS | Max 15 min delay | Use Step Functions for longer |
-| Kafka | No native delay | Use time-bucketed topics |
-| NATS Core | No delay support | Upgrade to JetStream |
-| RabbitMQ | Requires plugin | Use TTL + DLX pattern |
-
-## Related Documentation
-
-- [Transport Capabilities](transport-capabilities.md)
-- [Protoflow Extensions](protoflow-extensions.md)
-- [CloudEvents Model](cloudevents-model.md)
+See [the runnable JetStream example](../examples/nats-cloudevents-delayed/main.go) and [the extension reference](protoflow-extensions.md).

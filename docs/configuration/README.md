@@ -169,7 +169,7 @@ Set `PostgresURL` to a PostgreSQL connection string. Protoflow creates its queue
 
 ### SQL delivery limits
 
-`Config.SQLMaxDeliver` counts **total native deliveries**, including the initial delivery. For the built-in SQLite and PostgreSQL transports, set it to 1 through 16. Zero retains the transport default. The limit applies when the subscriber returns a negative acknowledgement. A successful poison forward takes a separate path. Leave `PoisonQueue` empty to use native dead letters.
+`Config.SQLMaxDeliver` counts **total native deliveries**, including the initial delivery. For the built-in SQLite and PostgreSQL transports, set it to 1 through 16. Zero retains the transport default. The limit applies when the subscriber returns a negative acknowledgement. A [PostgreSQL lease takeover](../transactional-workers.md#operate-replicas) can repeat an attempt after process loss without recording a failure. A successful poison forward takes a separate path. Leave `PoisonQueue` empty to use native dead letters.
 
 | Setting | SQLite | PostgreSQL |
 | --- | --- | --- |

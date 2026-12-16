@@ -17,7 +17,7 @@ Choose the failure behavior before the broker. Acknowledging a delivery and comm
 | `sqlite` | A single local deployment with a persistent file | Lease recovery requires the same database file. Pod-local storage can disappear |
 | `postgres` | Replicas with one shared database | Expired leases allow takeover. Enable [transactional workers](../transactional-workers.md) for a shared inbox and atomic SQL output |
 
-Use [the configuration reference](../configuration/README.md) for connection fields and [the broker test script](../../scripts/test-brokers.sh) for integration coverage. Delivery can repeat. A broker transaction alone cannot guarantee a single application write. Each PostgreSQL topic is a competing queue, so use distinct destinations for independent recipients.
+Use [the configuration reference](../configuration/README.md) for connection fields, [the checked capability table](../transport-capabilities.md#transport-comparison) for registry flags and [the broker test script](../../scripts/test-brokers.sh) for integration coverage. Delivery can repeat. A broker transaction alone cannot guarantee a single application write. Each PostgreSQL topic is a competing queue, so use distinct destinations for independent recipients.
 
 ## Transport Details
 
@@ -94,7 +94,7 @@ cfg := &protoflow.Config{
 **Pros:**
 
 - Mature, battle-tested broker
-- Native delayed messages (via plugin or dead-letter exchange)
+- Broker-specific routing options when provisioned
 - Flexible routing patterns
 - Message prioritization
 
@@ -102,14 +102,7 @@ cfg := &protoflow.Config{
 
 - Lower throughput than Kafka
 - More complex to scale horizontally
-- Plugin required for delayed messages
-
-**Delayed Messages:**
-
-```go
-// Set TTL and dead-letter exchange for delayed processing
-msg.Metadata.Set("x-delay", "60000") // 60 seconds (requires rabbitmq_delayed_message_exchange plugin)
-```
+- Delays require compatible routing and deployment settings. Test the actual publisher and queues before relying on [a delivery time](../roadmap-delayed-delivery.md#current-status).
 
 ---
 
@@ -127,25 +120,16 @@ cfg := &protoflow.Config{
 
 **Pros:**
 
-- Fully managed, no operational overhead
+- Managed queues and topics
 - Automatic scaling
 - Pay-per-use pricing
 - Native AWS integration
 
 **Cons:**
 
-- Limited delay support (max 15 minutes visibility timeout)
-- No strict ordering (FIFO queues have limitations)
-- Higher latency than dedicated brokers
-- AWS lock-in
-
-**Delayed Messages:**
-
-SQS doesn't support true delayed messages, but you can use:
-
-1. Visibility timeout (up to 12 hours, but affects retries)
-2. Message timers in SQS (up to 15 minutes)
-3. Step Functions for longer delays
+- The [AWS adapter](../../transport/aws/aws.go) publishes through SNS. Do not rely on generic CloudEvents delay metadata to schedule an SQS delivery.
+- Configure subscriptions, permissions, redrive and visibility for the deployed queues. A visibility timeout affects consumers after delivery.
+- Verify ordering and deduplication against the actual topic and queue configuration.
 
 ---
 
@@ -281,14 +265,14 @@ SQLite transport provides programmatic DLQ access:
 ```go
 cfg := &protoflow.Config{
     PubSubSystem: "postgres",
-    PostgresURL:  "postgres://user:pass@localhost:5432/dbname?sslmode=disable",
+    PostgresURL:  os.Getenv("POSTGRES_URL"), // Use a TLS-verified writer connection.
 }
 ```
 
 **Pros:**
 
 - ✅ **Native delayed message support** - Schedule jobs for future processing
-- ✅ **SKIP LOCKED** - Efficient concurrent consumer support without blocking
+- Concurrent claims use `SKIP LOCKED`. Business rows can still block. Concurrent consumers can finish out of order.
 - Optional [atomic inbox and output queue](../transactional-workers.md)
 - Built-in DLQ with inspection and replay
 - Horizontal scaling with multiple consumers
@@ -429,7 +413,7 @@ cfg := &protoflow.Config{
 
 ## Delayed Message Support Summary
 
-Protoflow supports the `protoflow_delay` metadata field on PostgreSQL, SQLite and JetStream. Check the [transport settings](../configuration/README.md) and broker limits before choosing a delivery time. A delay is a lower bound. Polling, recovery and backlog can postpone processing.
+For raw messages, PostgreSQL and SQLite read `protoflow_delay` as a Go duration. JetStream reads `pf_delay_ms` as decimal milliseconds. For a CloudEvent, `PublishEventAfter` sets the delay metadata. Polling, recovery and backlog can postpone processing. Check [the implemented paths and their limits](../roadmap-delayed-delivery.md#current-status).
 
 ## DLQ (Dead Letter Queue) Capabilities
 

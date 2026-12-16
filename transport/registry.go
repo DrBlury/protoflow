@@ -45,7 +45,7 @@ func (r *Registry) RegisterWithCapabilities(name string, builder Builder, caps C
 }
 
 // GetCapabilities returns the capabilities for a registered transport.
-// Returns a zero Capabilities struct if the transport is unknown.
+// Missing declarations return only the supplied Name. Use Has to check registration.
 func (r *Registry) GetCapabilities(name string) Capabilities {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

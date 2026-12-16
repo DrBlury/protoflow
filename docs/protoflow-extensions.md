@@ -18,6 +18,8 @@ Protoflow defines a set of CloudEvents extension attributes (prefixed with `pf_`
 | `pf_error_message` | string | - | Last error message (DLQ events) |
 | `pf_correlation_id` | string | - | Request correlation identifier |
 
+[Transactional PostgreSQL handlers](transactional-workers.md) roll back on handler errors and use native SQL delivery counts and dead letters. An envelope’s retry hints do not override that policy.
+
 ## Retry Extensions
 
 ### pf_attempt
@@ -54,7 +56,7 @@ if protoflow.ExceedsMaxAttempts(evt) {
 
 ### pf_next_attempt_at
 
-Scheduled time for the next retry attempt. Used by transports that support delayed redelivery.
+A timestamp a consumer can inspect. Setting this attribute alone does not move a PostgreSQL row’s `available_at` time. Use [the delay extension](#pf_delay_ms) when publishing to a supported adapter.
 
 ```go
 // Get next attempt time
@@ -149,7 +151,7 @@ protoflow.SetCorrelationID(&evt, "req-abc-123")
 
 ### pf_delay_ms
 
-Delay in milliseconds before the event should be processed.
+Requested delay in whole milliseconds. `SetDelay` truncates fractional milliseconds. Check [the active adapter](roadmap-delayed-delivery.md#current-status) before relying on this hint.
 
 ```go
 // Get delay in milliseconds
@@ -246,15 +248,6 @@ protoflow.CopyTracingContext(srcEvt, &dstEvt)
 
 ## Transport Considerations
 
-Different transports may handle extensions differently:
+For a positive whole-millisecond delay, [the CloudEvents publisher](../internal/runtime/cloudevents_api.go) writes both decimal `pf_delay_ms` and a Go duration in `protoflow_delay`. JetStream uses the first field. PostgreSQL and SQLite use the second to compute `available_at`. Other adapters may deliver the event immediately. [Check transport behavior](roadmap-delayed-delivery.md) before depending on a deadline.
 
-| Transport | Native Delay | Native DLQ | Extension Storage |
-|-----------|--------------|------------|-------------------|
-| NATS JetStream | ✅ Headers | ✅ Max Deliver | Message Headers |
-| Kafka | ❌ Emulated | ❌ Emulated | Message Headers |
-| RabbitMQ | ✅ TTL/Plugin | ✅ DLX | Message Properties |
-| AWS SQS | ✅ DelaySeconds | ✅ Redrive | Message Attributes |
-| SQLite | ✅ available_at | ✅ DLQ table | JSON metadata |
-| PostgreSQL | ✅ scheduled_at | ✅ DLQ table | JSONB metadata |
-
-When a transport doesn't support native delayed delivery, protoflow emulates it at the application level using the `pf_delay_ms` and `pf_next_attempt_at` extensions.
+The [operations API](operations.md#recover-a-delivery) works with native SQL dead letters. A CloudEvent sent to a `.dead` topic needs a consumer for that topic. Use [the transport guide](transport-capabilities.md) to distinguish broker features, registered flags and application recovery.

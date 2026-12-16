@@ -1,14 +1,14 @@
 package transport
 
 // Capabilities describes the features supported by a transport backend.
-// Use this to introspect what operations are available at runtime.
+// These are declarations. Check the adapter and broker configuration before relying on a feature.
 type Capabilities struct {
 	// SupportsDelay indicates the transport can natively delay message delivery.
 	// When false, delayed delivery must be emulated by the application.
 	SupportsDelay bool
 
 	// SupportsNativeDLQ indicates the transport has built-in dead letter queue support.
-	// When false, protoflow will handle DLQ routing at the application level.
+	// When false, configure application-level routing if dead letters are needed.
 	SupportsNativeDLQ bool
 
 	// SupportsOrdering indicates the transport guarantees message ordering.
@@ -58,8 +58,8 @@ func (c Capabilities) RequiresDLQEmulation() bool {
 	return !c.SupportsNativeDLQ
 }
 
-// SupportsReliableDelivery returns true if the transport supports at-least-once
-// delivery semantics (ack + nack).
+// SupportsReliableDelivery reports support for both ack and nack.
+// This flag alone cannot establish durability across restarts.
 func (c Capabilities) SupportsReliableDelivery() bool {
 	return c.SupportsAck && c.SupportsNack
 }
@@ -205,7 +205,7 @@ var (
 
 // GetCapabilities returns the capabilities for a transport by name.
 // Uses the registry to look up capabilities registered by each transport package.
-// Returns a zero Capabilities struct if the transport is unknown.
+// Unknown names return only the supplied Name. Check DefaultRegistry.Has for registration.
 func GetCapabilities(transportName string) Capabilities {
 	return DefaultRegistry.GetCapabilities(transportName)
 }

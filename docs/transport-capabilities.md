@@ -1,275 +1,65 @@
-# Transport Capabilities
+# Transport capabilities
 
-Protoflow provides a standard way for transports to declare their abilities, enabling runtime introspection and conditional behavior.
+Use [the transport guide](transports/README.md) to choose a queue. Use this page to interpret what the Go registry reports. A capability describes a driver or backend feature. You still need to verify broker settings, adapter behavior and the failure guarantees required by your application.
 
-## Capabilities Structure
+## Querying capabilities
 
-```go
-type Capabilities struct {
-    // Feature support
-    SupportsDelay        bool  // Native delayed delivery
-    SupportsNativeDLQ    bool  // Built-in dead letter queue
-    SupportsOrdering     bool  // Message ordering guarantees
-    SupportsTracing      bool  // Native trace context propagation
-    SupportsBatching     bool  // Batch publish support
-    SupportsAck          bool  // Explicit acknowledgment
-    SupportsNack         bool  // Negative acknowledgment (redelivery)
-    SupportsPriority     bool  // Priority queues
-    SupportsPartitioning bool  // Message partitioning
+### By transport name
 
-    // Limits
-    MaxMessageSize   int64  // Maximum message size (bytes, 0=unknown)
-    MaxDelayDuration int64  // Maximum delay (ms, 0=unlimited)
-
-    // Metadata
-    Name    string  // Transport name
-    Version string  // Driver/transport version
-}
-```
-
-## Transport Comparison
-
-| Capability | Channel | Kafka | RabbitMQ | NATS | JetStream | AWS SQS | SQLite | Postgres |
-|------------|:-------:|:-----:|:--------:|:----:|:---------:|:-------:|:------:|:--------:|
-| Delay | ❌ | ❌ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
-| Native DLQ | ❌ | ❌ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
-| Ordering | ✅ | ✅¹ | ✅ | ❌ | ✅ | ✅² | ✅ | ✅ |
-| Tracing | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ |
-| Batching | ❌ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |
-| Ack | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
-| Nack | ✅ | ❌ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
-| Priority | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ |
-| Partitioning | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-
-¹ Within partition
-² FIFO queues only
-
-## Querying Capabilities
-
-### From Service
+Import `github.com/drblury/protoflow`. The root package registers the built-in transports. An unknown name is echoed in `Name` with all flags disabled. Use `transport.DefaultRegistry.Has(name)` from `github.com/drblury/protoflow/transport` to check whether a builder exists.
 
 ```go
-caps := svc.GetTransportCapabilities()
-
-if caps.SupportsDelay {
-    // Use native delayed delivery
-    err := svc.PublishEventAfter(ctx, evt, 5*time.Minute)
-} else {
-    // Schedule externally or use application-level delay
-}
+caps := protoflow.GetCapabilities("postgres")
+fmt.Println(caps.SupportsDelay, caps.SupportsNativeDLQ)
+fmt.Println(caps.SupportsOrdering, caps.SupportsPriority)
+// Prints true true, then false false.
 ```
 
-### By Transport Name
+### From a service
 
-```go
-caps := protoflow.GetCapabilities("nats-jetstream")
+`svc.GetTransportCapabilities()` looks up the configured transport by name. It does not probe a running broker or check the privileges of the current connection.
 
-fmt.Printf("Transport: %s\n", caps.Name)
-fmt.Printf("Supports Delay: %v\n", caps.SupportsDelay)
-fmt.Printf("Supports DLQ: %v\n", caps.SupportsNativeDLQ)
-```
+## Transport comparison
 
-## Helper Methods
+These are the values returned by [the public API](../libapi.go). [The documentation test](../transport_guide_test.go) checks the entire table against the registered names and flags. Run `go test -run '^(TestTransportGuideMatchesRegistry|ExampleGetCapabilities)$' .` from the repository root.
 
-### RequiresDelayEmulation
+<!-- transport flags -->
+| Transport | Delay | Native DLQ | Ordering | Ack | Nack | Priority | Partitioning | Batching | Tracing |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| aws | yes | yes | yes | yes | yes | no | no | yes | yes |
+| channel | no | no | yes | yes | yes | no | no | no | no |
+| http | no | no | no | no | no | no | no | no | yes |
+| io | no | no | yes | no | no | no | no | no | no |
+| kafka | no | no | yes | yes | no | no | yes | yes | yes |
+| nats | no | no | no | no | no | no | no | no | yes |
+| nats-jetstream | yes | yes | yes | yes | yes | no | no | yes | yes |
+| postgres | yes | yes | no | yes | yes | no | no | yes | no |
+| rabbitmq | yes | yes | yes | yes | yes | yes | no | no | yes |
+| sqlite | yes | yes | yes | yes | yes | no | no | yes | no |
+<!-- end transport flags -->
 
-```go
-if caps.RequiresDelayEmulation() {
-    // Transport doesn't support native delay
-    // Use application-level scheduling
-}
-```
+**Ordering.** A positive flag may apply only within a partition, stream or specific queue configuration. Retries and concurrent workers can change completion order. If two independent services must each process a PostgreSQL event, publish to two separate topics. Workers on the same topic compete.
 
-### RequiresDLQEmulation
+**Delay.** Check [the implemented paths](roadmap-delayed-delivery.md#current-status) before using a deadline. The registry includes broker features. For example, the AWS and RabbitMQ entries report support, but the generic CloudEvents delay metadata alone does not establish a delivery time on those adapters.
 
-```go
-if caps.RequiresDLQEmulation() {
-    // Transport doesn't support native DLQ
-    // Protoflow will handle DLQ routing
-}
-```
+**Dead letters.** The flag describes backend support. The [operations console](operations.md#recover-a-delivery) can inspect and replay native SQL dead letters. An external broker needs its own configuration and tools. A poison topic and a native dead-letter queue are separate destinations.
 
-### SupportsReliableDelivery
+**Tracing.** The flag refers to transport support. Protoflow can still attach correlation metadata and [record shared PostgreSQL activity](transactional-workers.md#operate-replicas).
 
-```go
-if caps.SupportsReliableDelivery() {
-    // Transport supports at-least-once delivery
-    // (both ack and nack available)
-}
-```
+## PostgreSQL
 
-## Transport Details
+The [poller](../transport/postgres/postgres.go) selects due messages by `available_at` and row ID. It skips locked rows so another worker can make progress. A later message can finish first. PostgreSQL workers provide **neither FIFO completion nor message priority**. Use the [command journal](command-journal.md) to order decisions per business scope.
 
-### Go Channel
+For a service running in replaceable pods, [enable transactional workers](transactional-workers.md). Keep the inbox, business writes and outgoing publications in the same PostgreSQL transaction. A positive acknowledgement flag alone cannot provide this guarantee. A remote recipient still needs a stable key and its own duplicate protection.
 
-In-memory transport for testing and local development.
+## Helper methods
 
-```go
-cfg := &protoflow.Config{
-    PubSubSystem: "channel",
-}
-```
+- `RequiresDelayEmulation()` returns the inverse of `SupportsDelay`. It does not start a scheduler.
+- `RequiresDLQEmulation()` returns the inverse of `SupportsNativeDLQ`. Choose how to handle failures and where to inspect them.
+- `SupportsReliableDelivery()` requires both `SupportsAck` and `SupportsNack`. An in-memory channel passes this check and can still lose its contents on exit.
 
-- **Best for**: Unit tests, local development
-- **Persistence**: None (in-memory)
-- **Max message size**: Unlimited
+Inspect the [capability definitions](../transport/capabilities.go) for the limit fields. Compare the configured message size and delay against the broker and service. A zero value cannot establish the limits of a deployment.
 
-### Apache Kafka
+## Custom transport capabilities
 
-Distributed streaming platform with high throughput.
-
-```go
-cfg := &protoflow.Config{
-    PubSubSystem:       "kafka",
-    KafkaBrokers:       []string{"localhost:9092"},
-    KafkaConsumerGroup: "my-group",
-}
-```
-
-- **Best for**: High-throughput streaming, log aggregation
-- **Ordering**: Within partition (use message key)
-- **Max message size**: 1MB (default, configurable)
-
-### RabbitMQ
-
-Flexible message broker with advanced routing.
-
-```go
-cfg := &protoflow.Config{
-    PubSubSystem: "rabbitmq",
-    RabbitMQURL:  "amqp://guest:guest@localhost:5672/",
-}
-```
-
-- **Best for**: Complex routing, priority queues
-- **Delay**: Via delayed-message-exchange plugin or message TTL
-- **DLQ**: Native via x-dead-letter-exchange
-
-### NATS Core
-
-Lightweight, high-performance messaging.
-
-```go
-cfg := &protoflow.Config{
-    PubSubSystem: "nats",
-    NATSURL:      "nats://localhost:4222",
-}
-```
-
-- **Best for**: Microservices, request-reply patterns
-- **Delivery**: At-most-once (fire and forget)
-- **Max message size**: 1MB (default)
-
-### NATS JetStream
-
-Persistent streaming built on NATS.
-
-```go
-cfg := &protoflow.Config{
-    PubSubSystem: "nats-jetstream",
-    NATSURL:      "nats://localhost:4222",
-}
-```
-
-- **Best for**: Event sourcing, reliable delivery
-- **Ordering**: Within stream
-- **DLQ**: Via max delivery attempts
-
-### AWS SNS/SQS
-
-Cloud-native pub/sub with message queuing.
-
-```go
-cfg := &protoflow.Config{
-    PubSubSystem:       "aws",
-    AWSRegion:          "us-east-1",
-    AWSAccessKeyID:     "...",
-    AWSSecretAccessKey: "...",
-}
-```
-
-- **Best for**: AWS-native applications
-- **Delay**: 0-15 minutes (SQS DelaySeconds)
-- **DLQ**: SQS redrive policy
-
-### SQLite
-
-Embedded queue for simple deployments.
-
-```go
-cfg := &protoflow.Config{
-    PubSubSystem: "sqlite",
-    SQLiteFile:   "queue.db",
-}
-```
-
-- **Best for**: Single-node apps, development, embedded systems
-- **Delay**: Via `available_at` column
-- **DLQ**: Separate `dead_letter_queue` table
-
-### PostgreSQL
-
-Production-ready transactional queue.
-
-```go
-cfg := &protoflow.Config{
-    PubSubSystem: "postgres",
-    PostgresURL:  "postgres://user:pass@localhost:5432/mydb",
-}
-```
-
-- **Best for**: Production workloads, transactional guarantees
-- **Delay**: Via `scheduled_at` column
-- **Concurrency**: SKIP LOCKED for efficient workers
-
-## Conditional Feature Usage
-
-```go
-func processOrder(ctx context.Context, svc *protoflow.Service, order Order) error {
-    caps := svc.GetTransportCapabilities()
-
-    // Create the event
-    evt := protoflow.NewCloudEvent("order.created", "order-service", order)
-
-    // Set max attempts based on transport capabilities
-    if caps.SupportsNativeDLQ {
-        protoflow.SetMaxAttempts(&evt, 5)
-    } else {
-        protoflow.SetMaxAttempts(&evt, 3) // Fewer attempts when DLQ is emulated
-    }
-
-    // Publish with delay if supported
-    if order.ScheduledDelivery.After(time.Now()) && caps.SupportsDelay {
-        delay := time.Until(order.ScheduledDelivery)
-        return svc.PublishEventAfter(ctx, evt, delay)
-    }
-
-    return svc.PublishEvent(ctx, evt)
-}
-```
-
-## Custom Transport Capabilities
-
-When implementing a custom transport, implement the `CapabilitiesProvider` interface:
-
-```go
-type CapabilitiesProvider interface {
-    Capabilities() Capabilities
-}
-
-type MyTransport struct {
-    // ...
-}
-
-func (t *MyTransport) Capabilities() protoflow.Capabilities {
-    return protoflow.Capabilities{
-        Name:              "my-transport",
-        SupportsDelay:     true,
-        SupportsNativeDLQ: false,
-        SupportsOrdering:  true,
-        SupportsAck:       true,
-        SupportsNack:      true,
-        MaxMessageSize:    10 * 1024 * 1024, // 10MB
-    }
-}
-```
+Register a builder and its flags together with [`transport.RegisterWithCapabilities`](../transport/registry.go). The [PostgreSQL adapter](../transport/postgres/postgres.go) registers its primary name and an alias. When writing a new adapter, test its actual behavior on disconnect, redelivery and shutdown separately from the flags.

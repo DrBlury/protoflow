@@ -159,6 +159,27 @@ func TestPublishEventAfter_WithDelay(t *testing.T) {
 	require.Equal(t, 1, len(topics))
 }
 
+func TestCloudEventDelayMetadata(t *testing.T) {
+	evt := ce.New("test.reminder", "test.source", nil)
+	ce.SetNextAttemptAfter(&evt, time.Hour)
+	msg, err := toWatermillMessage(evt)
+	require.NoError(t, err)
+	require.Empty(t, msg.Metadata.Get("protoflow_delay"))
+	require.Empty(t, msg.Metadata.Get("pf_delay_ms"))
+
+	ce.SetDelay(&evt, 5*time.Minute)
+	msg, err = toWatermillMessage(evt)
+	require.NoError(t, err)
+	require.Equal(t, "5m0s", msg.Metadata.Get("protoflow_delay"))
+	require.Equal(t, "300000", msg.Metadata.Get("pf_delay_ms"))
+
+	ce.SetDelay(&evt, time.Microsecond)
+	msg, err = toWatermillMessage(evt)
+	require.NoError(t, err)
+	require.Empty(t, msg.Metadata.Get("protoflow_delay"))
+	require.Equal(t, "0", msg.Metadata.Get("pf_delay_ms"))
+}
+
 func TestPublishEventAfter_ZeroDelay(t *testing.T) {
 	pub := &testPublisher{}
 	svc := &Service{
