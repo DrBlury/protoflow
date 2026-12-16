@@ -424,7 +424,7 @@ func (t *Transport) moveToDLQ(ctx context.Context, claim lease.Claim) error {
 	INSERT INTO %[1]s.dead_letter_queue (uuid, original_topic, payload, metadata, error_message, retry_count)
 	SELECT uuid, topic, payload, metadata, 'max retries exceeded', retry_count FROM moved
 	RETURNING id`, t.config.SchemaName)
-	tx, err := t.db.BeginTx(ctx, nil)
+	tx, err := BeginWrite(ctx, t.db, sql.LevelDefault)
 	if err != nil {
 		return err
 	}
@@ -492,7 +492,7 @@ func (t *Transport) GetDLQCount(topic string) (int64, error) {
 
 // ReplayDLQMessage moves a message from DLQ back to the main queue.
 func (t *Transport) ReplayDLQMessage(dlqID int64) error {
-	tx, err := t.db.Begin()
+	tx, err := BeginWrite(context.Background(), t.db, sql.LevelDefault)
 	if err != nil {
 		return err
 	}
@@ -530,7 +530,7 @@ func (t *Transport) ReplayDLQMessage(dlqID int64) error {
 
 // ReplayAllDLQ moves all messages from DLQ back to the main queue for a topic.
 func (t *Transport) ReplayAllDLQ(topic string) (int64, error) {
-	tx, err := t.db.Begin()
+	tx, err := BeginWrite(context.Background(), t.db, sql.LevelDefault)
 	if err != nil {
 		return 0, err
 	}

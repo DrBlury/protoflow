@@ -41,6 +41,19 @@ func (s *Service) configureInbox(ctx context.Context, deps ServiceDependencies) 
 // with a transactional PostgreSQL transport in both directions.
 func (s *Service) PostgresTransactionsEnabled() bool { return s != nil && s.inbox != nil }
 
+// PostgresWritable checks both lifecycle readiness and a live connection
+// from the transactional queue pool. Apply a short deadline. This probe
+// cannot guarantee a later commit and must stay out of liveness checks.
+func (s *Service) PostgresWritable(ctx context.Context) error {
+	if !s.PostgresTransactionsEnabled() {
+		return errors.New("protoflow: enable PostgreSQL transactions to probe the queue")
+	}
+	if err := s.Ready(ctx); err != nil {
+		return err
+	}
+	return s.queue.CheckWritable(ctx)
+}
+
 // PostgresTransaction groups SQL and publications for an existing durable
 // claim. This has no automatic deduplication. Use PostgresRequest for ingress.
 func (s *Service) PostgresTransaction(ctx context.Context, fn func(context.Context) error) error {

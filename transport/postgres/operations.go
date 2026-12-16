@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 
@@ -62,7 +63,7 @@ func (t *Transport) replayDeadLetter(ctx context.Context, topic string, id int64
 		RETURNING uuid
 	)
 	SELECT `+summary+` FROM claimed JOIN restored USING(uuid)`, t.config.SchemaName)
-	tx, err := t.db.BeginTx(ctx, nil)
+	tx, err := BeginWrite(ctx, t.db, sql.LevelDefault)
 	if err != nil {
 		return transport.DeadLetter{}, err
 	}

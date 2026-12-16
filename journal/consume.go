@@ -40,7 +40,7 @@ func (j *Journal[C, S]) Consume(ctx context.Context, m Message[C], decide func(*
 		}
 		return j.consume(ctx, tx, m, decide)
 	}
-	tx, err := j.db.BeginTx(ctx, nil)
+	tx, err := beginWrite(ctx, j.db, j.cfg.Dialect)
 	if err != nil {
 		return Operation{}, err
 	}

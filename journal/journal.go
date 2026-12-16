@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/drblury/protoflow/transport/postgres"
 )
 
 // Dialect selects the placeholder syntax and locking strategy.
@@ -123,8 +125,15 @@ func Open[C, S any](ctx context.Context, db *sql.DB, cfg Config) (*Journal[C, S]
 	return &Journal[C, S]{db: db, cfg: cfg, wake: make(chan struct{}, 1)}, nil
 }
 
+func beginWrite(ctx context.Context, db *sql.DB, dialect Dialect) (*sql.Tx, error) {
+	if dialect == Postgres {
+		return postgres.BeginWrite(ctx, db, sql.LevelDefault)
+	}
+	return db.BeginTx(ctx, nil)
+}
+
 func initSchema(ctx context.Context, db *sql.DB, dialect Dialect) error {
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := beginWrite(ctx, db, dialect)
 	if err != nil {
 		return err
 	}

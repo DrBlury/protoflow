@@ -47,6 +47,43 @@ func transientQueues(t *testing.T) (*Transport, *Transport) {
 	return open(), open()
 }
 
+func TestWritableEndpoint(t *testing.T) {
+	tr, _ := transientQueues(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	inbox, err := tr.OpenInbox(ctx)
+	require.NoError(t, err)
+	// A single real PostgreSQL session. lib/pq explicitly requests READ WRITE
+	// at BeginTx even when a session has default_transaction_read_only=on.
+	tr.db.SetMaxOpenConns(1)
+	_, err = tr.db.ExecContext(ctx, "SET default_transaction_read_only = on")
+	require.NoError(t, err)
+	require.ErrorIs(t, tr.CheckWritable(ctx), ErrReadOnly)
+	called := false
+	try := func() (bool, error) {
+		_, replayed, e := inbox.Request(ctx, "worker", "one", []byte("body"), func(context.Context) ([]byte, error) {
+			called = true
+			return []byte("result"), nil
+		})
+		return replayed, e
+	}
+	_, err = try()
+	require.ErrorIs(t, err, ErrReadOnly)
+	require.False(t, called)
+	require.ErrorIs(t, tr.PublishContext(ctx, "orders", message.NewMessage("id", []byte("body"))), ErrReadOnly)
+	require.ErrorIs(t, tr.ReplayDLQMessage(1), ErrReadOnly)
+	_, err = tr.db.ExecContext(ctx, "RESET default_transaction_read_only")
+	require.NoError(t, err)
+	require.NoError(t, tr.CheckWritable(ctx))
+	replayed, err := try()
+	require.NoError(t, err)
+	require.False(t, replayed)
+	require.True(t, called)
+	replayed, err = try()
+	require.NoError(t, err)
+	require.True(t, replayed)
+}
+
 func TestDeliveryKeyRetriedAcrossWorkers(t *testing.T) {
 	a, b := transientQueues(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)

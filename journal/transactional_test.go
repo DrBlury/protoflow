@@ -11,8 +11,31 @@ import (
 
 	"github.com/drblury/protoflow"
 	"github.com/drblury/protoflow/journal"
+	"github.com/drblury/protoflow/transport/postgres"
 	"github.com/stretchr/testify/require"
 )
+
+func TestJournalReadOnlySession(t *testing.T) {
+	withDatabase(t, func(t *testing.T, db *sql.DB, cfg journal.Config) {
+		if cfg.Dialect != journal.Postgres {
+			return
+		}
+		db.SetMaxOpenConns(1)
+		ctx := t.Context()
+		j, err := journal.Open[adjust, stock](ctx, db, cfg)
+		require.NoError(t, err)
+		_, err = db.ExecContext(ctx, "SET default_transaction_read_only = on")
+		require.NoError(t, err)
+		_, _, err = j.Submit(ctx, "hub", "original", adjust{Delta: 4})
+		require.ErrorIs(t, err, postgres.ErrReadOnly)
+		_, err = db.ExecContext(ctx, "RESET default_transaction_read_only")
+		require.NoError(t, err)
+		op, again, err := j.Submit(ctx, "hub", "original", adjust{Delta: 4})
+		require.NoError(t, err)
+		require.False(t, again)
+		require.Equal(t, int64(1), op.Sequence)
+	})
+}
 
 // Two API relays, no workers. The original implementation published yet
 // another copy on every lease expiration, even while the first was queued.

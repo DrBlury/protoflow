@@ -89,7 +89,7 @@ func (t *Transport) OpenInbox(ctx context.Context) (*Inbox, error) {
 // Serialize concurrent first starts. IF NOT EXISTS alone can race during
 // PostgreSQL catalog insertion. Release the advisory lock on commit or rollback.
 func (t *Transport) install(ctx context.Context, ddl string) error {
-	tx, err := t.db.BeginTx(ctx, nil)
+	tx, err := BeginWrite(ctx, t.db, sql.LevelDefault)
 	if err != nil {
 		return err
 	}
@@ -159,7 +159,7 @@ func (i *Inbox) Transact(ctx context.Context, fn func(context.Context) error) er
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	tx, err := i.queue.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	tx, err := BeginWrite(ctx, i.queue.db, sql.LevelReadCommitted)
 	if err != nil {
 		return err
 	}
@@ -222,7 +222,7 @@ func (t *Transport) PublishContext(ctx context.Context, topic string, msgs ...*m
 		}
 		return t.enqueue(ctx, w.tx, topic, msgs)
 	}
-	tx, err := t.db.BeginTx(ctx, nil)
+	tx, err := BeginWrite(ctx, t.db, sql.LevelDefault)
 	if err != nil {
 		return fmt.Errorf("postgres: open publish transaction: %w", err)
 	}
