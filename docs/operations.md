@@ -47,6 +47,27 @@ The page and `GET /api/handlers` are public on this listener. Handler summaries 
 
 Operations routes accept a single `Authorization: Bearer <token>` header and an empty request body. Keep tokens out of URLs, page source, logs and browser storage.
 
+## Help a new operator get started
+
+In **Live flow**, unlock with a read credential. Choose any card under **Follow a recent request**. Each shows the earliest visible topic for that ID, the time of its latest event and counts from this process’s recent window. A failed attempt can still appear after recovery. **Dead letters** shows which deliveries are still waiting in a supported SQL queue.
+
+[![Choose a recent parcel request to open its timeline](../assets/recent-requests.png)](../examples/operations/main.go)
+
+Use **Clear** to switch requests. A search or event filter hides the cards until you clear it. To find an older entry in the window, enter a known correlation ID and choose **Follow**. The first HTTP request ID in Hatch identifies the submission. On an idempotent retry, use the original submission ID. After a restart a SQL queue can still contain the failed message even when its timeline has gone.
+
+For your own application, provide contextual help when registering the dashboard. The strings are public and rendered as plain text. Supply instructions and variable names only. Keep credentials and internal addresses out of the guide.
+
+```go
+console := dashboard.WithGuide("Repair desk", dashboard.Guide{
+    FirstMessage: "Submit a repair. Open Live flow and select its request.",
+    ReadAccess: "Use the read token issued for the repair service.",
+    ReplayAccess: "The service owner provides replay access separately.",
+})
+deps := protoflow.ServiceDependencies{Dashboard: console}
+```
+
+Pass `deps` to the same service constructor as in [Enable the console](#enable-the-console). Defaults remain available through `dashboard.ForService(name)`. The guide grants no permissions.
+
 ## Trace one workflow
 
 Pass `protoflow.ContextWithCorrelationID(ctx, requestID)` to the first service publish call. An explicit correlation ID in message metadata takes precedence. Without either value, the service assigns an ID before it traces or publishes the message. Native SQL storage then keeps this ID through retries, dead-letter inspection and replay. Use an explicit ID to group several independent publications under one request.

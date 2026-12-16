@@ -30,10 +30,37 @@ func Handler() http.Handler { return ForService("Service") }
 // The page contains no connection strings, credentials or message contents.
 // Serve it at the root of the same origin as /api/handlers.
 func ForService(name string) http.Handler {
+	return WithGuide(name, Guide{})
+}
+
+// Guide provides brief service-specific instructions to a new dashboard user.
+// All text is public before sign-in. Use variable names, never secret values,
+// private file paths, access links or sensitive business data.
+type Guide struct {
+	FirstMessage string // how to generate a first observation
+	ReadAccess   string // where to find read credentials
+	ReplayAccess string // what a replay operator needs for this service
+}
+
+// WithGuide is ForService with application-specific onboarding. Empty fields
+// get generic instructions. The guide changes copy only, never permissions.
+func WithGuide(name string, guide Guide) http.Handler {
 	if strings.TrimSpace(name) == "" {
 		name = "Service"
 	}
-	body := strings.NewReplacer("@@name@@", html.EscapeString(name), "@@css@@", stylesheet, "@@js@@", script).Replace(page)
+	text := func(value, fallback string) string {
+		if strings.TrimSpace(value) == "" {
+			return fallback
+		}
+		return html.EscapeString(value)
+	}
+	body := strings.NewReplacer(
+		"@@name@@", html.EscapeString(name),
+		"@@first@@", text(guide.FirstMessage, "Publish a message to an input topic shown in Overview. Watch the handler count change when it runs."),
+		"@@read@@", text(guide.ReadAccess, "Ask the service owner for an operations read token. A read token lets you inspect activity without replaying messages."),
+		"@@replay@@", text(guide.ReplayAccess, "To replay a failed delivery, ask the service owner for operator access. A read token cannot move messages."),
+		"@@css@@", stylesheet, "@@js@@", script,
+	).Replace(page)
 	policy := "default-src 'none'; script-src " + digest(script) + "; style-src " + digest(stylesheet) + "; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {

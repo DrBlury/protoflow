@@ -10,6 +10,32 @@ import (
 	"github.com/drblury/protoflow/dashboard"
 )
 
+func TestGuideOnlyChangesPublicInstructions(t *testing.T) {
+	guide := dashboard.Guide{
+		FirstMessage: "Post to /repairs & check the audit handler.",
+		ReadAccess:   "Use READ_KEY from <local settings>.",
+		ReplayAccess: "Contact </p><script>owner()</script> @@js@@",
+	}
+	page := func(g dashboard.Guide) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		dashboard.WithGuide("Repair desk", g).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+		return w
+	}
+	base, custom := page(dashboard.Guide{}), page(guide)
+	if base.Header().Get("Content-Security-Policy") != custom.Header().Get("Content-Security-Policy") {
+		t.Fatal("guide text changed the script or style")
+	}
+	body := custom.Body.String()
+	if strings.Count(body, "<script>") != 1 || !strings.Contains(body, "/repairs &amp; check") ||
+		!strings.Contains(body, "READ_KEY from &lt;local settings&gt;") ||
+		!strings.Contains(body, "&lt;/script&gt; @@js@@") {
+		t.Fatal("the guide must be literal, escaped text")
+	}
+	if strings.Contains(base.Body.String(), "@@") || !strings.Contains(base.Body.String(), "operations read token") {
+		t.Fatal("missing default guide")
+	}
+}
+
 func TestDashboard(t *testing.T) {
 	handler := dashboard.ForService(`</title><script>alert("bad")</script>@@js@@`)
 	call := func(method, path string) *httptest.ResponseRecorder {

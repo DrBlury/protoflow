@@ -49,6 +49,8 @@ In a test, let two clients compete for a last unit. Expect one reservation and o
 
 ## Verify the operator console
 
+Test the first visit without knowing a request ID. Open **Live flow**, select a recent request by keyboard and compare its ID to the timeline. Check the empty service, a missing ID and a case with multiple deliveries. Clear the filters, lock the console and check that all protected rows and shortcuts disappear. Keep public instructions free of credentials.
+
 The [dashboard](dashboard) is embedded in Go and has no external assets at runtime. Start [the parcel example](examples/operations) manually or run the browser tests from a clean checkout with Node 22+, Go and a C compiler.
 
 ```sh

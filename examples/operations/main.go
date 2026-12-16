@@ -89,7 +89,9 @@ func demo(ctx context.Context, port int) error {
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	key := os.Getenv("PROTOFLOW_OPERATIONS_TOKEN")
+	access := "Use the PROTOFLOW_OPERATIONS_TOKEN you set before starting the parcel demo."
 	if key == "" {
+		access = "Open the private token file printed by the parcel demo in your terminal. Paste the value from that file below."
 		key = rand.Text() + rand.Text()
 		file := filepath.Join(dir, "operator-token")
 		if err = os.WriteFile(file, []byte(key+"\n"), 0600); err != nil {
@@ -100,7 +102,16 @@ func demo(ctx context.Context, port int) error {
 	cfg := &protoflow.Config{PubSubSystem: "sqlite", SQLiteFile: filepath.Join(dir, "queue.db"),
 		WebUIEnabled: true, WebUIPort: port, HTTPBindHost: "127.0.0.1", OperationsToken: key, OperationsReadToken: os.Getenv("PROTOFLOW_OPERATIONS_READ_TOKEN")}
 	// Skip in-handler retries so the first failed label reaches the transport DLQ.
-	deps := protoflow.ServiceDependencies{Dashboard: dashboard.ForService("Parcel dispatch"), DisableDefaultMiddlewares: true,
+	guide := dashboard.Guide{
+		FirstMessage: "The demo sends its own orders. Open Live flow to follow a recent request.",
+		ReadAccess:   access,
+		ReplayAccess: "Start with the waiting label. Review its message ID before replaying it.",
+	}
+	if cfg.OperationsReadToken != "" {
+		guide.ReadAccess = "To inspect this demo, use PROTOFLOW_OPERATIONS_READ_TOKEN from your environment."
+		guide.ReplayAccess = "For replay only. " + access
+	}
+	deps := protoflow.ServiceDependencies{Dashboard: dashboard.WithGuide("Parcel dispatch", guide), DisableDefaultMiddlewares: true,
 		Middlewares: []protoflow.MiddlewareRegistration{protoflow.CorrelationIDMiddleware(), protoflow.RecovererMiddleware()}}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	svc, err := protoflow.TryNewService(cfg, protoflow.NewSlogServiceLogger(logger), ctx, deps)

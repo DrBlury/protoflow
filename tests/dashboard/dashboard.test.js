@@ -74,7 +74,7 @@ async function capture(p, name, tag) {
   await mkdir(snapshots, { recursive: true });
   await p.screenshot({
     path: join(snapshots, tag + "-" + name + ".png"),
-    fullPage: true,
+    fullPage: name !== "recent",
     caret: "initial",
   });
 }
@@ -355,12 +355,25 @@ async function visit(t, browser, binary, name, width, scheme) {
   await get("query").fill("");
   await capture(p, "overview", tag);
   await p.getByRole("link", { name: "Dead letters" }).click();
+  await get("access-guide")
+    .filter({ hasText: "PROTOFLOW_OPERATIONS_READ_TOKEN" })
+    .waitFor();
+  await get("replay-guide")
+    .filter({ hasText: "PROTOFLOW_OPERATIONS_TOKEN" })
+    .waitFor();
+  await capture(p, "unlock", tag);
   await unlock("x".repeat(42));
   await get("error").filter({ hasText: "denied" }).waitFor();
   assert.equal(await get("token").inputValue(), "");
   await unlock(reader);
   await get("queue-total").filter({ hasText: "1 waiting" }).waitFor();
   assert.equal(await get("topic").inputValue(), "labels.print");
+  await get("lookupKind").selectOption("id");
+  assert.match(await get("id-help").innerText(), /Queue ID/);
+  await get("lookupKind").selectOption("message_id");
+  assert.match(await get("id-help").innerText(), /one delivery/);
+  await get("lookupKind").selectOption("correlation_id");
+  assert.match(await get("id-help").innerText(), /related messages/);
   await get("topic").selectOption("orders.web");
   await get("queue").filter({ hasText: "No messages waiting" }).waitFor();
   await click("refresh");
@@ -420,6 +433,27 @@ async function visit(t, browser, binary, name, width, scheme) {
   assert.equal(await get("queue-total").textContent(), "All queues clear");
   await p.getByRole("link", { name: "Live flow" }).click();
   await p.locator("#events .replayed").first().waitFor();
+  await click("pause");
+  await get("status").filter({ hasText: "Paused" }).waitFor();
+  const recent = get("requests").getByRole("button");
+  const requestIDs = await recent.locator("code").allTextContents();
+  assert.ok(requestIDs.length > 0 && requestIDs.length <= 3);
+  assert.equal(new Set(requestIDs).size, requestIDs.length);
+  assert.ok(requestIDs.every((id) => /^parcel-\d+$/.test(id)));
+  await capture(p, "recent", tag);
+  await recent.first().press("Enter");
+  await get("flowTitle").filter({ hasText: "timeline" }).waitFor();
+  assert.equal(await get("trace").inputValue(), requestIDs[0]);
+  assert.equal(await get("requests").innerText(), "");
+  assert.equal(replays, 2, "Following an ID must never move a delivery");
+  await click("reset");
+  await recent.first().waitFor();
+  await get("eventSearch").fill("does-not-exist");
+  assert.ok(await get("recent").isHidden());
+  await get("eventSearch").fill("");
+  await recent.first().waitFor();
+  await click("pause");
+  await get("status").filter({ hasText: "Live" }).waitFor();
   await p
     .getByRole("button", {
       name: "Follow correlation parcel-1001",
@@ -462,6 +496,8 @@ async function visit(t, browser, binary, name, width, scheme) {
   await click("lock");
   await get("unlockForm").waitFor();
   assert.equal(await get("events").innerText(), "");
+  assert.equal(await get("requests").innerText(), "");
+  assert.equal(await get("trace").inputValue(), "");
   assert.equal(
     await p.evaluate(() => localStorage.length + sessionStorage.length),
     0,

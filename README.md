@@ -37,7 +37,7 @@ go run ./examples/operations
 
 1. Open [the console](http://127.0.0.1:8081/). The demo prints the path of a private token file. If you already set `PROTOFLOW_OPERATIONS_TOKEN`, use that credential.
 2. Select **Dead letters** and unlock the console. The [queue summary](assets/dead-letters.png) shows one waiting message on `labels.print`. Choose **Correlation ID**, enter `parcel-1001`, then **Find across topics**. Select **Review** on the matching label.
-3. Confirm **Replay message**. Under **Live flow**, enter `parcel-1001` and choose **Follow**. Select the `labels.print` row to isolate the original failure, replay and successful delivery. **Export JSON** saves the visible event metadata.
+3. Confirm **Replay message**. Under **Live flow**, select the [recent request](docs/operations.md#help-a-new-operator-get-started) for `parcel-1001`. If a newer request has replaced it, enter `parcel-1001` and choose **Follow**. Select the `labels.print` row to isolate the original failure, replay and successful delivery. **Export JSON** saves the visible event metadata.
 4. Stop with Ctrl+C to remove the disposable queue.
 
 [![One live request has three message IDs. The label keeps its ID through failure, replay and processing.](assets/parcel-trace.png)](docs/operations.md)

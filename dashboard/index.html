@@ -50,6 +50,10 @@
         <div><h1>Message activity</h1><p id="caption">Waiting for the first handler sample</p></div>
         <a class="quiet" href="/api/handlers" target="_blank" rel="noopener">View JSON ↗</a>
       </div>
+      <div class="box first-message" id="first-message" hidden>
+        <div><h2>Waiting for the first handler call</h2><p>@@first@@</p></div>
+        <a id="open-flow" href="#stream" class="quiet" hidden>Open live flow →</a>
+      </div>
       <div class="box summary">
         <div class="stats">
           <div><span>Handled</span><strong id="total">—</strong></div>
@@ -92,13 +96,14 @@
       </div>
       <div id="gate" class="box gate" hidden>
         <div class="sigil"><svg><use href="#unlock"/></svg></div>
-        <div><h2>Operator access</h2>
-          <p>Use the operations token for this service. It stays in this tab until you lock the console or reload.</p>
+        <div><h2>Unlock message activity</h2>
+          <p id="access-guide">@@read@@</p>
+          <p id="replay-guide" hidden>@@replay@@</p>
           <form id="unlockForm" autocomplete="off">
             <label for="token">Operations token</label>
-            <div class="flex"><input type="password" id="token" autocomplete="off" required maxlength="256" placeholder="Enter token"><button class="primary" type="submit">Unlock</button></div>
+            <div class="flex"><input type="password" id="token" autocomplete="off" aria-describedby="access-guide gateNote" required maxlength="256" placeholder="Paste just the token"><button class="primary" type="submit">Unlock</button></div>
           </form>
-          <p class="note" id="gateNote">For a generated service, use PROTOFLOW_OPERATIONS_READ_TOKEN to inspect or PROTOFLOW_OPERATIONS_TOKEN to replay. Check the private .env file.</p>
+          <p class="note" id="gateNote">Paste the value without quotes or a Bearer prefix. Lock the console or reload to forget it.</p>
         </div>
       </div>
       <div id="stream" hidden>
@@ -107,10 +112,15 @@
           <select id="kind" aria-label="Filter by event type"><option value="">All events</option><option value="published">Published</option><option value="processed">Processed</option><option value="failed">Failed</option><option value="poisoned">Poisoned</option><option value="replayed">Replayed</option></select>
           <button id="export" title="Download visible event metadata as JSON">Export JSON</button>
         </div>
+        <div id="recent" hidden>
+          <h2>Follow a recent request</h2>
+          <div id="requests" role="group" aria-label="Recent requests"></div>
+        </div>
         <form id="correlate" class="flex">
-          <label for="trace">Correlation ID</label><input id="trace" placeholder="Follow a single request" autocomplete="off">
+          <label for="trace">Correlation ID</label><input id="trace" placeholder="Paste a request ID" aria-describedby="trace-tip" autocomplete="off" spellcheck="false" autocapitalize="off">
           <button type="submit">Follow</button><button type="button" id="reset" hidden>Clear</button>
         </form>
+        <p class="note" id="trace-tip">Use the same ID across all deliveries. For a Hatch submission, copy X-Request-ID from the first response or Hatch-Submission-ID from a retry.</p>
         <div class="box">
           <div class="flex stripe"><b id="flowTitle">Latest events</b><span id="position"></span></div>
           <div id="tracing" hidden></div><div id="events"></div>
@@ -137,10 +147,11 @@
               <option value="message_id">Message ID</option>
               <option value="id">Queue ID</option>
             </select>
-            <label class="find"><svg aria-hidden="true"><use href="#search"/></svg><input id="lookupValue" type="search" aria-label="Exact identifier" placeholder="Exact identifier" autocapitalize="off" spellcheck="false"><kbd>/</kbd></label>
+            <label class="find"><svg aria-hidden="true"><use href="#search"/></svg><input id="lookupValue" type="search" aria-label="Exact identifier" aria-describedby="id-help" placeholder="Exact identifier" autocapitalize="off" spellcheck="false"><kbd>/</kbd></label>
             <button class="primary" type="submit" id="lookupFind">Find</button>
             <button type="button" id="lookupClear" hidden>Clear</button>
           </form>
+          <p id="id-help" class="note" hidden></p>
           <div class="box queue-box">
             <div class="flex stripe"><b id="queueTitle">Waiting for review</b><span role="status" id="queueCount"></span></div>
             <div id="queue"></div>

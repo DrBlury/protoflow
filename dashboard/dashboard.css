@@ -11,7 +11,8 @@
   --warning: #fff2e9;
   --signal: #007a5c;
   --focus: #007686;
-  --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --mono:
+    ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   color-scheme: light;
   font:
     15px/1.5 -apple-system,
@@ -517,6 +518,104 @@ dd {
   border-top: 1px solid var(--line);
   margin-top: 38px;
   padding-top: 16px;
+}
+.first-message {
+  display: flex;
+  align-items: center;
+  gap: 14px 28px;
+  flex-wrap: wrap;
+  padding: 18px 22px;
+  margin-bottom: 18px;
+  border-left: 4px solid var(--aqua);
+}
+.first-message > div {
+  flex: 1 1 32rem;
+  min-width: 0;
+}
+.first-message h2,
+#recent h2 {
+  font-size: 15px;
+  letter-spacing: -0.02em;
+}
+.first-message p {
+  color: var(--muted);
+  font-size: 14px;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+#access-guide,
+#replay-guide {
+  overflow-wrap: anywhere;
+}
+#recent {
+  margin: 2px 0 17px;
+}
+#requests {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.request-card {
+  text-align: left;
+  justify-content: start;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  padding: 13px 15px;
+  border-radius: 12px;
+}
+.request-card strong {
+  display: block;
+  font-size: 14px;
+}
+.request-card code {
+  display: block;
+  color: var(--aqua);
+  font: 550 13px/1.5 var(--mono);
+  overflow-wrap: anywhere;
+}
+.request-card strong,
+.request-card span {
+  overflow-wrap: anywhere;
+}
+.request-card > span {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.55;
+}
+.request-card .failed-attempts {
+  color: var(--error);
+}
+.request-card:hover {
+  border-color: var(--aqua);
+  background: var(--hint);
+}
+#trace-tip {
+  margin: -10px 0 18px;
+}
+#id-help {
+  margin: 0 0 16px;
+}
+@media (max-width: 540px) {
+  #requests {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .request-card {
+    padding: 10px 12px;
+    gap: 3px;
+  }
+  .request-card:nth-child(n + 3) {
+    display: none;
+  }
+  .request-card code {
+    font-size: 12px;
+  }
+  #trace-tip {
+    margin-top: -6px;
+  }
 }
 .gate {
   display: flex;
@@ -1265,7 +1364,9 @@ dialog .flex {
   #lookup button {
     white-space: normal;
   }
-  #lookup #lookupFind { flex: 2; }
+  #lookup #lookupFind {
+    flex: 2;
+  }
   #review .queue-tools button,
   #lookup button {
     flex: 1;

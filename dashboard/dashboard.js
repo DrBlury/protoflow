@@ -146,6 +146,10 @@
       faults += stats?.messages_failed || 0;
       active += stats?.backlog?.in_flight || 0;
     }
+    $("first-message").hidden =
+      total > 0 || active > 0 || !list.length || list.some((h) => !h.stats);
+    $("open-flow").hidden =
+      !capability || ["unknown", "off"].includes(capability);
     $("total").textContent = count(total);
     $("faults").textContent = count(faults);
     $("faults").classList.toggle("bad", faults > 0);
@@ -325,6 +329,13 @@
       off || (tab === "dead-letters" && capability === "flow");
     const overview = tab === "overview";
     $("inactive").hidden = !unavailable;
+    $("replay-guide").hidden = tab !== "dead-letters";
+    $("token").setAttribute(
+      "aria-describedby",
+      tab === "dead-letters"
+        ? "access-guide replay-guide gateNote"
+        : "access-guide gateNote",
+    );
     const locked = !token || !capability || unavailable;
     $("gate").hidden = !!token || !capability || unavailable;
     // Keep an explicit way to forget a token during a network failure,
@@ -339,7 +350,7 @@
         ? "Only handler statistics are enabled"
         : "No native dead-letter queue";
       $("inactive-note").textContent = off
-        ? "Configure an operations read token and restart this service to follow messages. For a new Hatch service, choose Live flow under Setup."
+        ? "Configure an operations read token and restart this service to follow messages. For a new Hatch service, enable read access in the dashboard settings."
         : "Queue review requires a SQLite or PostgreSQL message transport with registered consumers. A separate application database does not enable it.";
       status("Unavailable");
       $("clock").textContent = "Handler statistics available";
@@ -367,7 +378,8 @@
       $("eventSearch").value =
       $("kind").value =
         "";
-    for (const id of ["events", "queue", "selection", "topic"])
+    $("recent").hidden = $("id-help").hidden = true;
+    for (const id of ["events", "queue", "selection", "topic", "requests"])
       $(id).replaceChildren();
     clearSummary();
     $("token").value = "";
@@ -395,7 +407,7 @@
   };
   $("unlockForm").onsubmit = (e) => {
     e.preventDefault();
-    const value = $("token").value;
+    const value = $("token").value.trim();
     $("token").value = "";
     if (!/^[!-~]{32,256}$/.test(value)) {
       message(
@@ -421,6 +433,8 @@
     events = visible = [];
     $("events").replaceChildren();
     $("tracing").replaceChildren();
+    $("requests").replaceChildren();
+    $("recent").hidden = true;
     $("export").disabled = true;
     $("reset").hidden = !correlation;
     $("eventSearch").value = $("kind").value = "";
@@ -519,7 +533,81 @@
     $("kind").value = "";
     showEvents();
   }
+  // Events arrive newest first. Show the earliest topic we still have per
+  // request and keep the latest three groups. A recorded failure can have a
+  // subsequent successful delivery, so don't summarize it as a pending job.
+  function recentRequests() {
+    const groups = new Map();
+    if (!correlation && !$("eventSearch").value.trim() && !$("kind").value) {
+      for (const event of events) {
+        const id = event.correlation_id;
+        if (!id || id === token || !/^[!-~]{1,256}$/.test(id)) continue;
+        if (!groups.has(id)) {
+          if (groups.size === 3) continue;
+          groups.set(id, { at: event.at, size: 0, failures: 0 });
+        }
+        const item = groups.get(id);
+        item.size++;
+        if (event.topic) item.topic = event.topic;
+        if (event.kind === "failed") item.failures++;
+      }
+    }
+    const fragment = document.createDocumentFragment();
+    for (const [id, info] of groups) {
+      const button = action(
+        "",
+        () => {
+          if (!token || correlation) return;
+          narrow(id);
+          $("reset").focus({ preventScroll: true });
+        },
+        "Show request " + id,
+        "request-card",
+      );
+      const title = el("strong", "", info.topic || "Request");
+      const caption = el(
+        "span",
+        "",
+        clock(info.at) +
+          " · " +
+          count(info.size) +
+          (info.size === 1 ? " event" : " events"),
+      );
+      if (info.failures)
+        caption.append(
+          el(
+            "span",
+            "failed-attempts",
+            " · " +
+              count(info.failures) +
+              (info.failures === 1 ? " failed attempt" : " failed attempts"),
+          ),
+        );
+      button.append(title, el("code", "", id), caption);
+      fragment.append(button);
+    }
+    $("recent").hidden = !groups.size;
+    replaceResults("requests", fragment);
+  }
+  function lookupHint() {
+    const key = $("lookupKind").value;
+    const hint =
+      key === "id"
+        ? "Use the number shown as Queue ID on a waiting delivery."
+        : key === "message_id"
+          ? "Copy the message ID for one delivery from Live flow."
+          : "Use the request ID shared by related messages. You can also browse a topic below without an ID.";
+    $("id-help").textContent =
+      (groupedSearch ? "" : "Search is limited to this topic. ") + hint;
+    $("lookupValue").placeholder =
+      key === "id"
+        ? "Queue number"
+        : key === "message_id"
+          ? "Exact message ID"
+          : "Exact request ID";
+  }
   function showEvents() {
+    recentRequests();
     const kind = $("kind").value,
       term = $("eventSearch").value;
     visible = events.filter(
@@ -543,6 +631,7 @@
       seen.add(key);
       if (ev.kind === "failed") pending.add(ev.id);
     }
+    $("trace-tip").hidden = !!correlation;
     $("flowTitle").textContent = correlation
       ? "Request timeline · oldest first"
       : "Latest events · newest first";
@@ -608,7 +697,7 @@
             ? "No matching events. Check the filter or event type."
             : correlation
               ? "No events for this request in the recent window. Try another ID or clear the trace."
-              : "Waiting for a message. Send an event to a registered topic.",
+              : $("first-message").querySelector("p").textContent,
         ),
       );
     replaceResults("events", fragment);
@@ -682,6 +771,7 @@
     clearSummary();
     $("lookupValue").value = value;
     $("lookupKind").value = key;
+    lookupHint();
     $("lookupClear").hidden = !value;
     $("lookupValue").setCustomValidity("");
     resetQueue();
@@ -722,6 +812,7 @@
     refresh(true);
   };
   $("lookupValue").oninput = $("lookupKind").onchange = () => {
+    lookupHint();
     $("lookupValue").setCustomValidity("");
     $("lookupClear").hidden = !filter && !$("lookupValue").value;
   };
@@ -914,9 +1005,8 @@
     const supported = data.dlq_supported && topics.length;
     $("lookup").hidden = !supported || !checked;
     $("lookupFind").textContent = groupedSearch ? "Find across topics" : "Find";
-    $("lookupValue").placeholder = groupedSearch
-      ? "Exact identifier"
-      : "Exact identifier on this topic";
+    $("id-help").hidden = $("lookup").hidden;
+    lookupHint();
     if ((!supported || !checked) && filter) {
       lookup("correlation_id", "");
       notify("Exact lookup is unavailable. Showing the unfiltered queue.");
@@ -1205,7 +1295,7 @@
     message("");
     $("clock").textContent = "Waiting for data";
     if (overview || token) status("Connecting");
-    else $("clock").textContent = "Operator access required";
+    else $("clock").textContent = "Operations token required";
     $("toast").hidden = true;
     window.scrollTo(0, 0);
     refresh(true);
