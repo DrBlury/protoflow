@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -148,18 +149,27 @@ func checkNativeDLQ(t *testing.T, cfg *configpkg.Config, supplied string) {
 		return err == nil && n == 0
 	}, 3*time.Second, 20*time.Millisecond)
 	recovered.Store(true)
-	checkReplayRace(t, web, replay, topic, entry.ID)
+	reviewed := checkDeliveryLookup(t, web, list, replay, topic, entry)
+	checkReplayRace(t, web, reviewed, topic, entry.ID)
 	checkCounts(0)
-	var successes int
+	var successes, scrubbed int
 	for _, row := range audit.results() {
 		require.Len(t, row, 3)
-		require.Equal(t, strconv.FormatInt(entry.ID, 10), row["queue_id"])
+		if row["queue_id"] == "" {
+			// Duplicate or empty query parameters discard the entire query.
+			require.Equal(t, http.StatusText(http.StatusBadRequest), row["result"])
+			require.Empty(t, row["topic"])
+			scrubbed++
+		} else {
+			require.Equal(t, strconv.FormatInt(entry.ID, 10), row["queue_id"])
+		}
 		require.NotContains(t, fmt.Sprint(row), "private")
 		if row["result"] == "replayed" {
 			require.Equal(t, topic, row["topic"])
 			successes++
 		}
 	}
+	require.Equal(t, 2, scrubbed)
 	require.Equal(t, 1, successes)
 	select {
 	case delivered := <-deliveries:
@@ -180,6 +190,41 @@ func checkNativeDLQ(t *testing.T, cfg *configpkg.Config, supplied string) {
 		return counts["published"] == 1 && counts["failed"] > 0 && counts["replayed"] == 1 && counts["processed"] == 1
 	}, time.Second, 10*time.Millisecond)
 	require.NotContains(t, operatorRequest(web, "GET", "/api/events").Body.String(), "private")
+}
+
+// Check identifiers on the original failed delivery, including a stale
+// operator review. Only the matching revision may return to the queue.
+func checkDeliveryLookup(t *testing.T, web http.Handler, list, replay, topic string, entry transport.DeadLetter) string {
+	t.Helper()
+	id := strconv.FormatInt(entry.ID, 10)
+	for _, q := range []string{"&id=" + id, "&message_id=" + url.QueryEscape(entry.MessageID), "&correlation_id=" + url.QueryEscape(entry.CorrelationID)} {
+		page := operatorRequest(web, "GET", list+q)
+		require.Equal(t, 200, page.Code, q)
+		require.JSONEq(t, operatorRequest(web, "GET", list).Body.String(), page.Body.String())
+	}
+	for _, q := range []string{"&id=9007199254740993", "&message_id=missing", "&correlation_id=missing"} {
+		page := operatorRequest(web, "GET", list+q)
+		require.Equal(t, 200, page.Code)
+		require.JSONEq(t, fmt.Sprintf(`{"topic":%q,"items":[],"total":0}`, topic), page.Body.String())
+	}
+	for _, q := range []string{"&id=0", "&id=01", "&id=-1", "&id=9223372036854775808", "&message_id=a&correlation_id=b", "&id=1&message_id=a", "&message_id=a%20b", "&correlation_id=" + url.QueryEscape(operatorKey())} {
+		require.Equal(t, 400, operatorRequest(web, "GET", list+q).Code)
+	}
+	var page struct {
+		Items []struct {
+			Revision string `json:"revision"`
+		}
+	}
+	require.NoError(t, json.Unmarshal(operatorRequest(web, "GET", list).Body.Bytes(), &page))
+	require.Len(t, page.Items, 1)
+	revision := page.Items[0].Revision
+	require.Regexp(t, "^[0-9a-f]{64}$", revision)
+	for _, q := range []string{"&revision=abc", "&revision=", "&revision=" + revision + "&revision=" + revision} {
+		require.Equal(t, 400, operatorRequest(web, "POST", replay+q).Code)
+	}
+	require.Equal(t, 412, operatorRequest(web, "POST", replay+"&revision="+strings.Repeat("a", 64)).Code)
+	require.Contains(t, operatorRequest(web, "GET", list).Body.String(), entry.MessageID)
+	return replay + "&revision=" + revision
 }
 
 func checkReplayRace(t *testing.T, web http.Handler, path, topic string, id int64) {
@@ -226,10 +271,12 @@ func checkLiveTrace(t *testing.T, port int, topic string) {
 	require.NoError(t, err)
 	require.Equal(t, 200, res.StatusCode)
 	var feed struct {
+		Review    bool     `json:"dlq_review"`
 		Supported bool     `json:"dlq_supported"`
 		Topics    []string `json:"dlq_topics"`
 	}
 	require.NoError(t, json.Unmarshal(body, &feed))
+	require.True(t, feed.Review)
 	require.True(t, feed.Supported)
 	require.Equal(t, []string{topic, topic + ".other"}, feed.Topics)
 }

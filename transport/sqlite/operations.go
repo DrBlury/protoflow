@@ -12,22 +12,44 @@ import (
 
 // Keep one extra character so the HTTP boundary can reject long identifiers
 // rather than display an ambiguous truncated prefix.
-const summary = `id, substr(uuid,1,257),
-  substr(CASE WHEN json_valid(metadata) THEN
+const correlation = `CASE WHEN json_valid(metadata) THEN
     coalesce(nullif(json_extract(metadata,'$.correlation_id'),''), json_extract(metadata,'$.pf_correlation_id'),'')
-    ELSE '' END,1,257), failed_at, retry_count`
+    ELSE '' END`
+
+const summary = `id, substr(uuid,1,257), substr(` + correlation + `,1,257), failed_at, retry_count`
 
 // ListDeadLetters reports metadata for a single source topic, newest first.
 func (t *Transport) ListDeadLetters(ctx context.Context, topic string, limit, offset int) ([]transport.DeadLetter, int64, error) {
-	const count = `SELECT COUNT(*) FROM dead_letter_queue WHERE original_topic = ?`
-	const page = `SELECT ` + summary + ` FROM dead_letter_queue WHERE original_topic = ?
-		ORDER BY failed_at DESC, id DESC LIMIT ? OFFSET ?`
-	return dlq.Page(ctx, t.db, count, page, topic, limit, offset)
+	return t.FindDeadLetters(ctx, topic, transport.DeadLetterFilter{}, limit, offset)
+}
+
+// FindDeadLetters filters before counting and paging, in the same snapshot.
+func (t *Transport) FindDeadLetters(ctx context.Context, topic string, filter transport.DeadLetterFilter, limit, offset int) ([]transport.DeadLetter, int64, error) {
+	where, args, err := dlq.Where(filter, correlation, "?")
+	if err != nil {
+		return nil, 0, err
+	}
+	from := ` FROM dead_letter_queue WHERE original_topic = ?` + where
+	count := `SELECT COUNT(*)` + from
+	page := `SELECT ` + summary + from + ` ORDER BY failed_at DESC, id DESC LIMIT ? OFFSET ?`
+	return dlq.Page(ctx, t.db, count, page, topic, limit, offset, args...)
 }
 
 // ReplayDeadLetter moves exactly one message to its original topic. The first
 // statement takes SQLite's write lock before a concurrent caller can claim it.
 func (t *Transport) ReplayDeadLetter(ctx context.Context, topic string, id int64) (transport.DeadLetter, error) {
+	return t.replayDeadLetter(ctx, topic, id, "")
+}
+
+// ReplayReviewedDeadLetter rolls back the move if any reviewed field changed.
+func (t *Transport) ReplayReviewedDeadLetter(ctx context.Context, topic string, id int64, revision string) (transport.DeadLetter, error) {
+	if len(revision) != 64 {
+		return transport.DeadLetter{}, transport.ErrDeadLetterChanged
+	}
+	return t.replayDeadLetter(ctx, topic, id, revision)
+}
+
+func (t *Transport) replayDeadLetter(ctx context.Context, topic string, id int64, revision string) (transport.DeadLetter, error) {
 	var entry transport.DeadLetter
 	tx, err := t.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -56,6 +78,9 @@ func (t *Transport) ReplayDeadLetter(ctx context.Context, topic string, id int64
 		WHERE id = ? AND original_topic = ? RETURNING `+summary, id, topic))
 	if err != nil {
 		return entry, err
+	}
+	if revision != "" && entry.Revision(topic) != revision {
+		return transport.DeadLetter{}, transport.ErrDeadLetterChanged
 	}
 	return entry, tx.Commit()
 }

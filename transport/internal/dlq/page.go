@@ -17,8 +17,26 @@ func Scan(row interface{ Scan(...any) error }) (transport.DeadLetter, error) {
 	return d, err
 }
 
+// Where builds one static predicate from a filter. The caller supplies
+// constants for the transport's JSON projection and parameter syntax.
+// Values are always separate query arguments.
+func Where(f transport.DeadLetterFilter, correlation, marker string) (string, []any, error) {
+	switch {
+	case !f.Valid():
+		return "", nil, errors.New("invalid dead-letter filter")
+	case f.ID != 0:
+		return " AND id = " + marker, []any{f.ID}, nil
+	case f.MessageID != "":
+		return " AND uuid = " + marker, []any{f.MessageID}, nil
+	case f.CorrelationID != "":
+		return " AND " + correlation + " = " + marker, []any{f.CorrelationID}, nil
+	default:
+		return "", nil, nil
+	}
+}
+
 // Page returns a snapshot, including the total even when the page is empty.
-func Page(ctx context.Context, db *sql.DB, count, page, topic string, limit, offset int) ([]transport.DeadLetter, int64, error) {
+func Page(ctx context.Context, db *sql.DB, count, page, topic string, limit, offset int, filter ...any) ([]transport.DeadLetter, int64, error) {
 	if topic == "" || limit < 1 || limit > 100 || offset < 0 || offset > 1_000_000 {
 		return nil, 0, errors.New("invalid dead-letter page")
 	}
@@ -28,10 +46,11 @@ func Page(ctx context.Context, db *sql.DB, count, page, topic string, limit, off
 	}
 	defer func() { _ = tx.Rollback() }()
 	var total int64
-	if err := tx.QueryRowContext(ctx, count, topic).Scan(&total); err != nil {
+	args := append([]any{topic}, filter...)
+	if err := tx.QueryRowContext(ctx, count, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := tx.QueryContext(ctx, page, topic, limit, offset)
+	rows, err := tx.QueryContext(ctx, page, append(args, limit, offset)...)
 	if err != nil {
 		return nil, 0, err
 	}

@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
@@ -124,9 +125,10 @@ func (s *Service) serveEvents(w http.ResponseWriter, r *http.Request, canReplay 
 		return
 	}
 	_, summary := s.operations.dlq.(transport.DLQCounter)
+	_, review := s.operations.dlq.(transport.DLQReview)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"dlq_summary": summary,
-		"items":       s.operations.recent(limit, correlation), "capacity": traceCapacity,
+		"dlq_summary": summary, "dlq_review": review,
+		"items": s.operations.recent(limit, correlation), "capacity": traceCapacity,
 		"dlq_supported": s.operations.dlq != nil, "dlq_topics": s.dlqTopics(),
 		"can_replay": canReplay && s.operations.dlq != nil,
 	})
@@ -181,11 +183,47 @@ func (s *Service) serveDLQSummary(w http.ResponseWriter, r *http.Request, _ bool
 	_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "total": total})
 }
 
+// A lookup always stays inside one registered topic. It may select one exact
+// identifier, never an arbitrary expression or a partial match.
+func (o *operations) lookup(q url.Values) (transport.DeadLetterFilter, bool) {
+	f := transport.DeadLetterFilter{MessageID: q.Get("message_id"), CorrelationID: q.Get("correlation_id")}
+	if raw := q.Get("id"); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n <= 0 || strconv.FormatInt(n, 10) != raw {
+			return f, false
+		}
+		f.ID = n
+	}
+	return f, f.Valid() && o.identifier(f.MessageID) == f.MessageID && o.identifier(f.CorrelationID) == f.CorrelationID
+}
+
+type reviewedDelivery struct {
+	transport.DeadLetter
+	Revision string `json:"revision,omitempty"`
+}
+
+// Only offer a revision for an identity the operator can actually inspect.
+// Never expose even a hash of a credential or a truncated identifier.
+func (o *operations) projectLetters(topic string, items []transport.DeadLetter, review bool) []reviewedDelivery {
+	out := make([]reviewedDelivery, 0, len(items))
+	for _, entry := range items {
+		item := reviewedDelivery{DeadLetter: entry}
+		item.MessageID = o.identifier(entry.MessageID)
+		item.CorrelationID = o.identifier(entry.CorrelationID)
+		if review && item.MessageID != "" && item.MessageID == entry.MessageID && item.CorrelationID == entry.CorrelationID {
+			item.Revision = entry.Revision(topic)
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
 func (s *Service) serveDeadLetters(w http.ResponseWriter, r *http.Request, _ bool) {
-	q, ok := operationQuery(r, "topic", "limit", "offset")
+	q, ok := operationQuery(r, "topic", "limit", "offset", "id", "message_id", "correlation_id")
 	limit, validLimit := queryNumber(q.Get("limit"), 25, 1, 100)
 	offset, validOffset := queryNumber(q.Get("offset"), 0, 0, 1_000_000)
-	if !ok || !validLimit || !validOffset {
+	filter, valid := s.operations.lookup(q)
+	if !ok || !valid || !validLimit || !validOffset {
 		operationError(w, http.StatusBadRequest)
 		return
 	}
@@ -194,20 +232,40 @@ func (s *Service) serveDeadLetters(w http.ResponseWriter, r *http.Request, _ boo
 		operationError(w, status)
 		return
 	}
-	items, total, err := s.operations.dlq.ListDeadLetters(r.Context(), topic, limit, offset)
+	reviewer, supported := s.operations.dlq.(transport.DLQReview)
+	var items []transport.DeadLetter
+	var total int64
+	var err error
+	switch {
+	case supported:
+		items, total, err = reviewer.FindDeadLetters(r.Context(), topic, filter, limit, offset)
+	case filter != (transport.DeadLetterFilter{}):
+		operationError(w, http.StatusNotImplemented)
+		return
+	default:
+		items, total, err = s.operations.dlq.ListDeadLetters(r.Context(), topic, limit, offset)
+	}
 	if err != nil {
 		operationError(w, http.StatusServiceUnavailable)
 		return
 	}
-	for i := range items {
-		items[i].MessageID = s.operations.identifier(items[i].MessageID)
-		items[i].CorrelationID = s.operations.identifier(items[i].CorrelationID)
+	_ = json.NewEncoder(w).Encode(map[string]any{"items": s.operations.projectLetters(topic, items, supported), "topic": topic, "total": total})
+}
+
+func validRevision(value string) bool {
+	if value == "" {
+		return true
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "topic": topic, "total": total})
+	if len(value) != 64 || strings.ToLower(value) != value {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
 }
 
 func (s *Service) serveReplay(w http.ResponseWriter, r *http.Request, canReplay bool) {
-	q, ok := operationQuery(r, "topic")
+	q, ok := operationQuery(r, "topic", "revision")
+	revision := q.Get("revision")
 	raw := r.PathValue("id")
 	id, err := strconv.ParseInt(raw, 10, 64)
 	topic := q.Get("topic")
@@ -220,10 +278,13 @@ func (s *Service) serveReplay(w http.ResponseWriter, r *http.Request, canReplay 
 	if !ok || err != nil || id < 1 || strconv.FormatInt(id, 10) != raw {
 		raw, status = "", http.StatusBadRequest
 	}
+	if !validRevision(revision) {
+		status = http.StatusBadRequest
+	}
 	if !canReplay {
 		status = http.StatusForbidden
 	} else if status == http.StatusOK {
-		status = s.replay(r.Context(), topic, id)
+		status = s.replay(r.Context(), topic, id, revision)
 	}
 	result := http.StatusText(status)
 	if status == http.StatusOK {
@@ -237,15 +298,27 @@ func (s *Service) serveReplay(w http.ResponseWriter, r *http.Request, canReplay 
 	_ = json.NewEncoder(w).Encode(map[string]string{"id": raw, "topic": topic, "state": result})
 }
 
-func (s *Service) replay(ctx context.Context, topic string, id int64) int {
+func (s *Service) replay(ctx context.Context, topic string, id int64, revision string) int {
 	if s.Ready(ctx) != nil {
 		return http.StatusServiceUnavailable
 	}
 	started := time.Now()
-	entry, err := s.operations.dlq.ReplayDeadLetter(ctx, topic, id)
+	var entry transport.DeadLetter
+	var err error
+	if revision != "" {
+		reviewer, ok := s.operations.dlq.(transport.DLQReview)
+		if !ok {
+			return http.StatusNotImplemented
+		}
+		entry, err = reviewer.ReplayReviewedDeadLetter(ctx, topic, id, revision)
+	} else {
+		entry, err = s.operations.dlq.ReplayDeadLetter(ctx, topic, id)
+	}
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return http.StatusNotFound
+	case errors.Is(err, transport.ErrDeadLetterChanged):
+		return http.StatusPreconditionFailed
 	case errors.Is(err, transport.ErrDeliveryActive):
 		return http.StatusConflict
 	case err != nil:

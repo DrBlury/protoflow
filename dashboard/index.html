@@ -124,10 +124,28 @@
             <div class="flex"><h2 id="queue-total"></h2><span class="note" id="queue-scope"></span></div>
             <div id="backlogs" role="group" aria-label="Topics with waiting messages"></div>
           </div>
-          <div class="flex filters"><label for="topic">Source topic</label><select id="topic"></select><button id="refresh">Refresh queue</button></div>
-          <div class="box"><div class="flex stripe"><b id="queueTitle">Waiting for review</b><span id="queueCount"></span></div><div id="queue"></div></div>
+          <div class="flex filters queue-tools">
+            <label for="topic">Source topic</label>
+            <select id="topic"></select>
+            <button id="refresh">Refresh queue</button>
+            <button id="queueExport" disabled title="Download the current page of delivery metadata">Export page</button>
+          </div>
+          <form id="lookup" autocomplete="off" hidden>
+            <select id="lookupKind" aria-label="Look up by">
+              <option value="correlation_id">Correlation ID</option>
+              <option value="message_id">Message ID</option>
+              <option value="id">Queue ID</option>
+            </select>
+            <label class="find"><svg aria-hidden="true"><use href="#search"/></svg><input id="lookupValue" type="search" aria-label="Exact identifier" placeholder="Exact identifier" maxlength="256" autocapitalize="off" spellcheck="false"><kbd>/</kbd></label>
+            <button class="primary" type="submit" id="lookupFind">Find</button>
+            <button type="button" id="lookupClear" hidden>Clear</button>
+          </form>
+          <div class="box queue-box">
+            <div class="flex stripe"><b id="queueTitle">Waiting for review</b><span role="status" id="queueCount"></span></div>
+            <div id="queue"></div>
+          </div>
           <div class="flex pager"><span id="pageRange"></span><button id="prev">Previous</button><button id="next">Next</button></div>
-          <p class="note">Replay returns one message to its original topic. Resolve the cause first and check for external side effects. Other operators can update the queue while you review it.</p>
+          <p class="note">Export page saves the displayed metadata, including identifiers. Keep the file private. Replay returns one message to its original topic. Resolve the cause first and check for external side effects. Other operators can update the queue while you review it.</p>
         </div>
       </div>
     </section>
@@ -137,6 +155,7 @@
     <h2 id="modalHeading">Replay one message?</h2>
     <p>The original consumer will receive another delivery. Side effects may run again.</p>
     <dl id="selection"></dl>
+    <p id="reviewGuard" class="note" hidden>The queue will check the identifiers, failure time and retry count before moving this delivery.</p>
     <div class="flex"><button id="cancel">Cancel</button><button id="retry" class="primary">Replay message</button></div>
   </dialog>
   <p id="toast" role="status" hidden></p>

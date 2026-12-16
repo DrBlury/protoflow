@@ -11,23 +11,47 @@ import (
 	"github.com/drblury/protoflow/transport/internal/dlq"
 )
 
-const summary = `id, left(uuid,257),
-	left(coalesce(nullif(metadata->>'correlation_id',''), metadata->>'pf_correlation_id',''),257),
-	failed_at, retry_count`
+const correlation = `coalesce(nullif(metadata->>'correlation_id',''), metadata->>'pf_correlation_id','')`
+
+const summary = `id, left(uuid,257), left(` + correlation + `,257), failed_at, retry_count`
 
 // ListDeadLetters reports metadata for a single source topic, newest first.
 func (t *Transport) ListDeadLetters(ctx context.Context, topic string, limit, offset int) ([]transport.DeadLetter, int64, error) {
-	// #nosec G201 -- New validates the schema identifier. All request values are parameters.
-	count := fmt.Sprintf(`SELECT COUNT(*) FROM %s.dead_letter_queue WHERE original_topic = $1`, t.config.SchemaName)
-	// #nosec G201 -- New validates the schema identifier.
-	page := fmt.Sprintf(`SELECT `+summary+` FROM %s.dead_letter_queue WHERE original_topic = $1
-		ORDER BY failed_at DESC, id DESC LIMIT $2 OFFSET $3`, t.config.SchemaName)
-	return dlq.Page(ctx, t.db, count, page, topic, limit, offset)
+	return t.FindDeadLetters(ctx, topic, transport.DeadLetterFilter{}, limit, offset)
+}
+
+// FindDeadLetters filters before counting and paging, in the same snapshot.
+func (t *Transport) FindDeadLetters(ctx context.Context, topic string, filter transport.DeadLetterFilter, limit, offset int) ([]transport.DeadLetter, int64, error) {
+	where, args, err := dlq.Where(filter, correlation, "$2")
+	if err != nil {
+		return nil, 0, err
+	}
+	// #nosec G201 -- New validates the schema. Filter expressions are fixed, and all values are bound.
+	from := fmt.Sprintf(` FROM %s.dead_letter_queue WHERE original_topic = $1`, t.config.SchemaName) + where
+	paging := " LIMIT $2 OFFSET $3"
+	if len(args) != 0 {
+		paging = " LIMIT $3 OFFSET $4"
+	}
+	count := `SELECT COUNT(*)` + from
+	page := `SELECT ` + summary + from + ` ORDER BY failed_at DESC, id DESC` + paging
+	return dlq.Page(ctx, t.db, count, page, topic, limit, offset, args...)
 }
 
 // ReplayDeadLetter atomically claims a row in the selected topic and restores
 // the original delivery identity. A failed insert rolls back the entire move.
 func (t *Transport) ReplayDeadLetter(ctx context.Context, topic string, id int64) (transport.DeadLetter, error) {
+	return t.replayDeadLetter(ctx, topic, id, "")
+}
+
+// ReplayReviewedDeadLetter rolls back the move if any reviewed field changed.
+func (t *Transport) ReplayReviewedDeadLetter(ctx context.Context, topic string, id int64, revision string) (transport.DeadLetter, error) {
+	if len(revision) != 64 {
+		return transport.DeadLetter{}, transport.ErrDeadLetterChanged
+	}
+	return t.replayDeadLetter(ctx, topic, id, revision)
+}
+
+func (t *Transport) replayDeadLetter(ctx context.Context, topic string, id int64, revision string) (transport.DeadLetter, error) {
 	// #nosec G201 -- New validates the schema identifier.
 	query := fmt.Sprintf(`WITH claimed AS (
 		DELETE FROM %[1]s.dead_letter_queue WHERE id = $1 AND original_topic = $2
@@ -50,6 +74,9 @@ func (t *Transport) ReplayDeadLetter(ctx context.Context, topic string, id int64
 	}
 	if err != nil {
 		return entry, err
+	}
+	if revision != "" && entry.Revision(topic) != revision {
+		return transport.DeadLetter{}, transport.ErrDeadLetterChanged
 	}
 	return entry, tx.Commit()
 }

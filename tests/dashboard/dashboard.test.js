@@ -159,6 +159,75 @@ async function groupedCount(browser, origin, engine) {
   }
 }
 
+// Read-only operators can locate a delivery from either direction. A search
+// happens on the transport, while all queue totals remain unfiltered.
+async function inspectQueue(p, tag, reader) {
+  const get = (id) => p.locator("#" + id);
+  const entry = get("queue").locator(".letter");
+  const field = get("lookupValue");
+  const search = async (kind, value) => {
+    await get("lookupKind").selectOption(kind);
+    await field.fill(value);
+    await get("lookupFind").click();
+  };
+  await search("id", "9223372036854775808");
+  assert.equal(await field.evaluate((n) => n.validity.valid), false);
+  await search("message_id", reader);
+  assert.equal(await field.inputValue(), "");
+  await search("id", "9007199254740993");
+  await get("queueCount").filter({ hasText: "0 matches" }).waitFor();
+  assert.ok(await get("queueExport").isDisabled());
+  assert.equal(await get("queue-total").textContent(), "1 waiting for review");
+  await search("correlation_id", "parcel-1001");
+  await get("queueCount").filter({ hasText: "1 match" }).waitFor();
+  await capture(p, "lookup", tag);
+  const saving = p.waitForEvent("download");
+  await get("queueExport").click();
+  const file = await saving;
+  assert.equal(file.suggestedFilename(), "protoflow-dead-letters.json");
+  const content = await readFile(await file.path(), "utf8");
+  assert.ok(
+    !content.includes(reader) && !content.includes("missed first delivery"),
+  );
+  const page = JSON.parse(content);
+  assert.equal(page.total, 1);
+  assert.equal(page.offset, 0);
+  assert.equal(page.topic, "labels.print");
+  assert.deepEqual(page.filter, { correlation_id: "parcel-1001" });
+  assert.equal(page.items.length, 1);
+  const one = page.items[0];
+  assert.deepEqual(Object.keys(one).sort(), [
+    "correlation_id",
+    "failed_at",
+    "id",
+    "message_id",
+    "retry_count",
+    "revision",
+  ]);
+  assert.match(one.revision, /^[0-9a-f]{64}$/);
+  assert.equal(typeof one.id, "string");
+  await search("id", one.id);
+  await entry.filter({ hasText: one.message_id }).waitFor();
+  await entry
+    .getByRole("button", { name: "Follow correlation parcel-1001" })
+    .click();
+  await get("flowTitle").filter({ hasText: "timeline" }).waitFor();
+  const jump = p
+    .getByRole("button", {
+      name: "Find in dead letters for message " + one.message_id,
+    })
+    .first();
+  await jump.click();
+  await entry.filter({ hasText: one.message_id }).waitFor();
+  assert.equal(await get("topic").inputValue(), page.topic);
+  assert.equal(await get("lookupKind").inputValue(), "message_id");
+  assert.equal(await field.inputValue(), one.message_id);
+  await get("lookupClear").click();
+  await get("queueCount").filter({ hasText: "1 total" }).waitFor();
+  assert.equal(await field.inputValue(), "");
+  return one.revision;
+}
+
 async function visit(t, browser, binary, name, width, scheme) {
   const { origin, token, reader } = await start(t, binary);
   const ctx = await browser.newContext({
@@ -171,7 +240,9 @@ async function visit(t, browser, binary, name, width, scheme) {
   const p = await ctx.newPage();
   t.after(() => ctx.close());
   const errors = [];
-  let replays = 0,
+  let stale = false,
+    reviewed,
+    replays = 0,
     hint = "",
     protectedReads = 0;
   p.on("pageerror", (err) => errors.push(err.name));
@@ -200,7 +271,16 @@ async function visit(t, browser, binary, name, width, scheme) {
       });
     if (u.pathname.startsWith("/api/") && u.pathname !== "/api/handlers")
       protectedReads++;
-    if (req.method() === "POST" && u.pathname.endsWith("/replay")) replays++;
+    if (req.method() === "POST" && u.pathname.endsWith("/replay")) {
+      replays++;
+      if (!reviewed || u.searchParams.get("revision") !== reviewed)
+        errors.push("missing revision");
+      if (stale) {
+        stale = false;
+        u.searchParams.set("revision", "0".repeat(64));
+        return route.continue({ url: u.href });
+      }
+    }
     return route.continue();
   });
   p.setDefaultTimeout(13900);
@@ -242,15 +322,29 @@ async function visit(t, browser, binary, name, width, scheme) {
   await click("refresh");
   await get("queue").filter({ hasText: "No messages waiting" }).waitFor();
   assert.equal(await get("topic").inputValue(), "orders.web");
-  await p.getByRole("button", { name: "Inspect queue labels.print" }).click();
+  const backlog = get("backlogs").getByRole("button", {
+    name: /labels\.print/,
+  });
+  await backlog.click();
+  await backlog.filter({ hasText: "labels.print" }).waitFor();
   assert.equal(await get("topic").inputValue(), "labels.print");
   await get("queue").filter({ hasText: "Read only" }).waitFor();
+  await backlog.focus();
+  const current = await backlog.elementHandle();
+  await get("refresh").evaluate((btn) => btn.click());
+  await p.waitForFunction((old) => !old.isConnected, current);
+  await get("backlogs").locator("button:focus").waitFor();
+  await current.dispose();
   assert.equal(
     await p.getByRole("button", { name: /^Review dead letter/ }).count(),
     0,
   );
   assert.equal(await get("access").textContent(), "Read only");
+  reviewed = await inspectQueue(p, tag, reader);
+  await get("lookupValue").fill("forget-on-lock");
   await click("lock");
+  assert.equal(await get("lookupValue").inputValue(), "");
+  assert.ok(await get("queueExport").isDisabled());
   await unlock(token);
   await get("topic").selectOption("labels.print");
   const review = p.getByRole("button", { name: /^Review dead letter/ }).first();
@@ -261,6 +355,15 @@ async function visit(t, browser, binary, name, width, scheme) {
   await click("cancel");
   assert.equal(replays, 0);
   await review.click();
+  assert.ok(await get("reviewGuard").isVisible());
+  stale = true;
+  const conflict = p.waitForResponse(
+    (r) => r.request().method() === "POST" && r.url().includes("/replay?"),
+  );
+  await click("retry");
+  assert.equal((await conflict).status(), 412);
+  await get("toast").filter({ hasText: "changed after review" }).waitFor();
+  await review.click();
   await capture(p, "confirm", tag);
   const post = p.waitForResponse(
     (r) => r.request().method() === "POST" && r.url().includes("/replay?"),
@@ -268,7 +371,7 @@ async function visit(t, browser, binary, name, width, scheme) {
   await click("retry");
   assert.equal((await post).status(), 200);
   await get("queue").filter({ hasText: "No messages waiting" }).waitFor();
-  assert.equal(replays, 1);
+  assert.equal(replays, 2);
   assert.equal(await get("topic").inputValue(), "labels.print");
   assert.equal(await get("queue-total").textContent(), "All queues clear");
   await p.getByRole("link", { name: "Live flow" }).click();
@@ -296,6 +399,7 @@ async function visit(t, browser, binary, name, width, scheme) {
   );
   await printer.click();
   assert.ok((await p.locator("#events .event").count()) > 4);
+  assert.equal(await p.locator("#events .lookup-link").count(), 0);
   await capture(p, "trace", tag);
   const download = p.waitForEvent("download");
   await click("export");

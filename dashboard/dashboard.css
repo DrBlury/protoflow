@@ -11,8 +11,7 @@
   --warning: #fff2e9;
   --signal: #007a5c;
   --focus: #007686;
-  --mono:
-    ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   color-scheme: light;
   font:
     15px/1.5 -apple-system,
@@ -1150,5 +1149,106 @@ dialog .flex {
   }
   .queue-summary {
     padding: 16px;
+  }
+}
+
+.queue-tools {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+#topic {
+  flex: 1;
+  min-width: 0;
+  font: 13px var(--mono);
+}
+#review #refresh {
+  margin-left: auto;
+}
+#lookup {
+  display: flex;
+  gap: 10px;
+  margin: 0 0 18px;
+}
+#lookup .find {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+#lookup .find input {
+  width: 100%;
+  font-family: var(--mono);
+}
+#lookup button {
+  min-width: 78px;
+}
+.queue-box .stripe {
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  justify-content: space-between;
+}
+#queueTitle {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.queue-box .stripe b.filtered {
+  color: var(--aqua);
+  font: 600 13px/1.5 var(--mono);
+}
+.event .lookup-link {
+  display: flex;
+  margin-top: 5px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding-left: 0;
+}
+#reviewGuard {
+  margin-top: -6px;
+  margin-bottom: 20px;
+}
+@media (max-width: 700px) {
+  #lookup {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  #lookup .find {
+    flex-basis: 100%;
+    order: -1;
+  }
+  #lookup button {
+    min-width: 0;
+  }
+  #lookup select {
+    flex: 1;
+    min-width: 0;
+  }
+  #lookup kbd {
+    display: none;
+  }
+  #review #topic {
+    font: inherit;
+  }
+  #review #refresh {
+    margin: 0;
+  }
+}
+@media (max-width: 420px) {
+  #confirm {
+    padding: 18px;
+  }
+  #selection {
+    gap: 7px;
+    padding: 12px;
+  }
+  #selection dd {
+    font-size: 12px;
+  }
+  #review .queue-tools button,
+  #lookup button {
+    flex: 1;
+  }
+  #lookup select {
+    flex: 1 1 100%;
+    width: 100%;
   }
 }

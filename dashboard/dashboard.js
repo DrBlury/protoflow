@@ -17,7 +17,11 @@
   }
   function action(text, fn, label = "", cls = "") {
     const node = el("button", cls, text);
-    if (label) node.setAttribute("aria-label", label);
+    if (label) {
+      node.dataset.focusKey = label;
+      // Composed buttons already expose their topic and count or timeline.
+      node.setAttribute(text ? "aria-label" : "aria-description", label);
+    }
     node.onclick = fn;
     return node;
   }
@@ -300,7 +304,16 @@
     correlation = "",
     offset = 0,
     selection,
+    snapshot,
+    filter,
+    pendingTopic,
+    reviewable = new Set(),
     busy = false;
+  const lookupLabels = {
+    correlation_id: "Correlation ID",
+    message_id: "Message ID",
+    id: "Queue ID",
+  };
   const pageSize = 20;
   // Only offer credentials when the service can use them. A direct link
   // to a protected panel must check the same capability as Overview.
@@ -338,6 +351,10 @@
     cancelRead();
     token = "";
     correlation = "";
+    reviewable.clear();
+    pendingTopic = undefined;
+    lookup("correlation_id", "");
+    $("lookup").hidden = true;
     events = [];
     visible = [];
     offset = 0;
@@ -450,6 +467,9 @@
     const lanes = el("div", "lanes");
     const selected = $("eventSearch").value;
     for (const [id, g] of groups) {
+      const number = String(g.number).padStart(2, "0"),
+        name = g.topic || "Unknown topic",
+        journey = g.steps.join(" → ");
       const button = action(
         "",
         () => {
@@ -460,11 +480,8 @@
       );
       button.setAttribute("aria-pressed", selected === id ? "true" : "false");
       const line = el("span", "lane-title");
-      line.append(
-        el("span", "number", String(g.number).padStart(2, "0")),
-        el("b", "", g.topic || "Unknown topic"),
-      );
-      button.append(line, el("span", "journey", g.steps.join(" → ")));
+      line.append(el("span", "number", number), el("b", "", name));
+      button.append(line, el("span", "journey", journey));
       if (g.steps.includes("failed")) button.classList.add("attempt");
       lanes.append(button);
     }
@@ -488,6 +505,19 @@
     if (correlation) visible.reverse();
     $("position").textContent = visible.length + " shown";
     const groups = summarize();
+    // A prior failure can remain in the history after a successful replay.
+    // Only offer the shortcut on a failure still awaiting a known outcome.
+    const pending = new Set();
+    const seen = new Set();
+    for (const ev of events) {
+      if (!ev.message_id || !reviewable.has(ev.topic)) continue;
+      if (!["processed", "failed", "replayed", "poisoned"].includes(ev.kind))
+        continue;
+      const key = ev.topic + "\n" + ev.message_id;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (ev.kind === "failed") pending.add(ev.id);
+    }
     $("flowTitle").textContent = correlation
       ? "Request timeline · oldest first"
       : "Latest events · newest first";
@@ -507,10 +537,24 @@
             .join(" · "),
         ),
       );
+      if (pending.has(event.id)) {
+        source.append(
+          action(
+            "Find in dead letters",
+            () => jumpToDelivery(event.topic, event.message_id),
+            "Find in dead letters for message " + event.message_id,
+            "lookup-link",
+          ),
+        );
+      }
       const when = el("time", "time", clock(event.at));
       when.dateTime = event.at;
       when.title = event.at;
       const kind = el("span", "tag " + event.kind, event.kind);
+      const branch = groups.get(event.message_id);
+      const label = branch
+        ? "Message " + String(branch.number).padStart(2, "0")
+        : "";
       item.append(
         when,
         kind,
@@ -520,12 +564,11 @@
           "time",
           event.duration_ms > 0 ? duration(event.duration_ms) : "—",
         ),
-        correlation && groups.has(event.message_id)
+        correlation && branch
           ? action(
-              "Message " +
-                String(groups.get(event.message_id).number).padStart(2, "0"),
+              label,
               () => filterMessage(event.message_id),
-              "Match message " + event.id,
+              label + ", filter delivery for event " + event.id,
             )
           : traceAction(event.correlation_id),
       );
@@ -549,12 +592,12 @@
   function replaceResults(id, fragment) {
     const list = $(id);
     const focused = list.contains(document.activeElement)
-      ? document.activeElement.getAttribute("aria-label")
+      ? document.activeElement.dataset.focusKey
       : null;
     list.replaceChildren(fragment);
     if (focused)
       Array.from(list.querySelectorAll("button"))
-        .find((x) => x.getAttribute("aria-label") === focused)
+        .find((x) => x.dataset.focusKey === focused)
         ?.focus({ preventScroll: true });
   }
   $("kind").onchange = $("eventSearch").oninput = showEvents;
@@ -580,29 +623,149 @@
         duration_ms,
       }),
     );
+    download(
+      { captured_at: new Date().toISOString(), items },
+      "protoflow-events.json",
+    );
+  };
+  function download(snapshot, name) {
     const link = el("a");
-    const snapshot = { captured_at: new Date().toISOString(), items };
     link.href = URL.createObjectURL(
       new Blob([JSON.stringify(snapshot, null, 2) + "\n"], {
         type: "application/json",
       }),
     );
-    link.download = "protoflow-events.json";
+    link.download = name;
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  }
+  function resetQueue() {
+    snapshot = undefined;
+    $("queueExport").disabled = true;
+    $("queue").replaceChildren();
+    $("queueTitle").classList.toggle("filtered", !!filter);
+    $("queueTitle").textContent = filter
+      ? lookupLabels[filter.key] + " · " + filter.value
+      : "Waiting for review";
+    $("queueCount").textContent = $("pageRange").textContent = "";
+    $("prev").disabled = $("next").disabled = true;
+  }
+  function lookup(key, value) {
+    offset = 0;
+    filter = value ? { key, value } : undefined;
+    $("lookupValue").value = value;
+    $("lookupKind").value = key;
+    $("lookupClear").hidden = !value;
+    $("lookupValue").setCustomValidity("");
+    resetQueue();
+  }
+  function jumpToDelivery(topic, id) {
+    if (!token || !reviewable.has(topic) || id === token) return;
+    pendingTopic = topic;
+    lookup("message_id", id);
+    location.hash = "dead-letters";
+  }
+  function validRow(text) {
+    return (
+      /^[1-9]\d{0,18}$/.test(text) &&
+      (text.length < 19 || text <= "9223372036854775807")
+    );
+  }
+  $("lookup").onsubmit = (e) => {
+    e.preventDefault();
+    const field = $("lookupValue"),
+      value = field.value.trim(),
+      key = $("lookupKind").value;
+    if (
+      value &&
+      (value === token ||
+        !/^[!-~]{1,256}$/.test(value) ||
+        (key === "id" && !validRow(value)))
+    ) {
+      if (value === token) field.value = "";
+      field.setCustomValidity(
+        key === "id"
+          ? "Enter the positive queue ID shown on a delivery."
+          : "Enter a non-secret identifier without spaces.",
+      );
+      field.reportValidity();
+      return;
+    }
+    lookup(key, value);
+    refresh(true);
   };
-  function showQueue(page, canReplay) {
+  $("lookupValue").oninput = $("lookupKind").onchange = () => {
+    $("lookupValue").setCustomValidity("");
+    $("lookupClear").hidden = !filter && !$("lookupValue").value;
+  };
+  $("lookupClear").onclick = () => {
+    lookup("correlation_id", "");
+    $("lookupValue").focus();
+    refresh(true);
+  };
+  $("queueExport").onclick = () => {
+    if (token && snapshot) download(snapshot, "protoflow-dead-letters.json");
+  };
+  function showQueue(page, canReplay, checked) {
     const topic = $("topic").value;
-    if (page.topic !== topic || !Array.isArray(page.items))
+    if (
+      page.topic !== topic ||
+      !Array.isArray(page.items) ||
+      !Number.isSafeInteger(page.total) ||
+      page.total < page.items.length ||
+      page.items.length > pageSize ||
+      page.items.some(
+        (entry) =>
+          typeof entry.id !== "string" ||
+          !validRow(entry.id) ||
+          (filter && entry[filter.key] !== filter.value),
+      )
+    )
       throw Error("topic");
-    $("queueCount").textContent = count(page.total) + " total";
+    const items = page.items.map(
+      ({
+        id,
+        message_id,
+        correlation_id,
+        failed_at,
+        retry_count,
+        revision,
+      }) => ({
+        id,
+        message_id,
+        correlation_id,
+        failed_at,
+        retry_count,
+        ...(checked && /^[a-f0-9]{64}$/.test(revision) ? { revision } : {}),
+      }),
+    );
+    snapshot = {
+      captured_at: new Date().toISOString(),
+      topic,
+      filter: filter ? { [filter.key]: filter.value } : {},
+      offset,
+      limit: pageSize,
+      total: page.total,
+      items,
+    };
+    $("queueExport").disabled = !items.length;
+    $("queueCount").textContent =
+      count(page.total) +
+      (filter ? (page.total === 1 ? " match" : " matches") : " total");
     $("pageRange").textContent = page.total
-      ? offset + 1 + "–" + (offset + page.items.length) + " of " + page.total
-      : "No pending messages";
+      ? count(offset + 1) +
+        "–" +
+        count(offset + items.length) +
+        " of " +
+        count(page.total)
+      : filter
+        ? "No matches"
+        : "No pending messages";
     $("prev").disabled = !offset;
-    $("next").disabled = offset + page.items.length >= page.total;
+    $("next").disabled =
+      offset + items.length >= page.total || offset + pageSize > 1_000_000;
     const frag = document.createDocumentFragment();
-    for (const entry of page.items) {
+    for (const entry of items) {
       const row = el("div", "letter");
       const principal = el("div");
       principal.append(
@@ -618,19 +781,25 @@
         principal,
         chain,
         el("span", "time", "Retries " + count(entry.retry_count)),
-        canReplay
+        canReplay && (!checked || entry.revision)
           ? action(
               "Review",
               () => review(topic, entry),
               "Review dead letter " + entry.id,
             )
-          : el("span", "badge", "Read only"),
+          : el("span", "badge", canReplay ? "ID unavailable" : "Read only"),
       );
       frag.append(row);
     }
     if (!page.items.length)
       frag.append(
-        el("div", "empty", "No messages waiting for review on this topic."),
+        el(
+          "div",
+          "empty",
+          filter
+            ? "No matching delivery on this topic. Check the identifier, another topic or a recent replay."
+            : "No messages waiting for review on this topic.",
+        ),
       );
     replaceResults("queue", frag);
   }
@@ -685,6 +854,9 @@
     $("gate").hidden = true;
     $("stream").hidden = tab !== "stream";
     $("dead-letters").hidden = tab !== "dead-letters";
+    const topics = data.dlq_topics || [];
+    const checked = data.dlq_review === true;
+    reviewable = new Set(checked ? topics : []);
     if (tab === "stream") {
       events = data.items;
       $("flowNote").textContent =
@@ -694,14 +866,18 @@
       showEvents();
       return;
     }
-    const topics = data.dlq_topics || [];
     const supported = data.dlq_supported && topics.length;
+    $("lookup").hidden = !supported || !checked;
+    if ((!supported || !checked) && filter) {
+      lookup("correlation_id", "");
+      notify("Exact lookup is unavailable. Showing the unfiltered queue.");
+    }
     $("unsupported").hidden = !!supported;
     $("review").hidden = !supported;
     if (!supported) {
       clearSummary();
       $("topic").replaceChildren();
-      $("queue").replaceChildren();
+      resetQueue();
       return;
     }
     const picker = $("topic");
@@ -731,8 +907,16 @@
       else {
         picker.value = topics.find((t) => counts.get(t) > 0) || topics[0];
         offset = 0;
-        $("queue").replaceChildren();
+        resetQueue();
       }
+    }
+    if (pendingTopic) {
+      if (topics.includes(pendingTopic)) picker.value = pendingTopic;
+      else
+        notify(
+          "The source topic is no longer available. Check the selected queue.",
+        );
+      pendingTopic = undefined;
     }
     for (const opt of picker.options) {
       const label = counts.size
@@ -744,7 +928,12 @@
     else clearSummary();
     const page = await read(
       "/api/dlq?" +
-        new URLSearchParams({ topic: picker.value, limit: pageSize, offset }),
+        new URLSearchParams({
+          topic: picker.value,
+          limit: pageSize,
+          offset,
+          ...(filter ? { [filter.key]: filter.value } : {}),
+        }),
       signal,
       token,
     );
@@ -753,31 +942,37 @@
       offset = Math.max(0, Math.floor((page.total - 1) / pageSize) * pageSize);
       return loadOps(signal);
     }
-    showQueue(page, data.can_replay);
+    showQueue(page, data.can_replay, checked);
   }
   $("topic").onchange = () => {
     offset = 0;
-    $("queue").replaceChildren();
+    resetQueue();
     refresh(true);
   };
   $("prev").onclick = () => {
     offset = Math.max(0, offset - pageSize);
+    resetQueue();
     refresh(true);
   };
   $("next").onclick = () => {
     offset += pageSize;
+    resetQueue();
     refresh(true);
   };
   $("refresh").onclick = () => refresh(true);
   function review(topic, entry) {
     if (busy || !token) return;
     cancelRead();
-    selection = { topic, id: entry.id };
+    $("toast").hidden = true;
+    selection = { topic, id: entry.id, revision: entry.revision };
+    $("reviewGuard").hidden = !entry.revision;
     $("selection").replaceChildren(
       pair("Topic", topic),
       pair("Queue ID", entry.id),
       pair("Message ID", entry.message_id || "—"),
       pair("Correlation", entry.correlation_id || "—"),
+      pair("Failed at", clock(entry.failed_at, true)),
+      pair("Retries", count(entry.retry_count)),
     );
     $("confirm").showModal();
     $("cancel").focus();
@@ -793,7 +988,7 @@
   $("cancel").onclick = () => $("confirm").close();
   $("retry").onclick = async () => {
     if (!selection || busy || !token) return;
-    const { topic, id } = selection;
+    const { topic, id, revision } = selection;
     if (!/^[0-9]+$/.test(String(id))) return;
     busy = $("retry").disabled = $("cancel").disabled = true;
     $("retry").textContent = "Replaying…";
@@ -801,7 +996,10 @@
       timeout = setTimeout(() => stop.abort(), 12000);
     try {
       const path =
-        "/api/dlq/" + id + "/replay?" + new URLSearchParams({ topic });
+        "/api/dlq/" +
+        id +
+        "/replay?" +
+        new URLSearchParams(revision ? { topic, revision } : { topic });
       const result = await fetch(path, {
         method: "POST",
         signal: stop.signal,
@@ -813,6 +1011,12 @@
       if (result.status === 401 || result.status === 403) {
         lock();
         notify("Access expired. Unlock the console again.");
+        return;
+      }
+      if (result.status === 412) {
+        notify(
+          "This delivery changed after review. Nothing moved. Check the refreshed queue.",
+        );
         return;
       }
       if ([404, 409].includes(result.status)) {
@@ -844,6 +1048,7 @@
       clearTimeout(timeout);
       busy = $("retry").disabled = $("cancel").disabled = false;
       $("retry").textContent = "Replay message";
+      resetQueue();
       $("confirm").close();
       if (paused) refresh(true);
     }
@@ -961,7 +1166,9 @@
             ? "token"
             : tab === "stream"
               ? "eventSearch"
-              : "topic";
+              : !$("lookup").hidden
+                ? "lookupValue"
+                : "topic";
       $(target).focus();
     }
   });

@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 
 	configpkg "github.com/drblury/protoflow/internal/runtime/config"
 	loggingpkg "github.com/drblury/protoflow/internal/runtime/logging"
+	"github.com/drblury/protoflow/transport"
 )
 
 func readerKey() string { return strings.Repeat("read-", 8) }
@@ -35,6 +37,23 @@ func (a *replayAudit) results() []loggingpkg.LogFields {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append([]loggingpkg.LogFields{}, a.entries...)
+}
+
+func TestDeliveryLookupWithheldIdentity(t *testing.T) {
+	o := newOperations(operatorKey(), readerKey(), nil)
+	for _, entry := range []transport.DeadLetter{
+		{ID: 1, MessageID: operatorKey()}, {ID: 2, MessageID: "order", CorrelationID: readerKey()},
+		{ID: 3, MessageID: strings.Repeat("a", 257)}, {ID: 4, MessageID: "line\nbreak"},
+	} {
+		rows := o.projectLetters("jobs", []transport.DeadLetter{entry}, true)
+		require.Len(t, rows, 1)
+		require.Empty(t, rows[0].Revision)
+		data, err := json.Marshal(rows)
+		require.NoError(t, err)
+		require.NotContains(t, string(data), operatorKey())
+		require.NotContains(t, string(data), readerKey())
+		require.NotContains(t, string(data), "revision")
+	}
 }
 
 func TestOperationsTokenRoles(t *testing.T) {

@@ -53,7 +53,7 @@ Pass `protoflow.ContextWithCorrelationID(ctx, requestID)` to the first service p
 
 External producers that bypass the service should set `correlation_id` in the message metadata. The standard middleware can generate an ID on receipt for older messages without one, but that ID is local to the attempt. Existing queue rows retain their original metadata.
 
-`GET /api/events?correlation_id=req-57&limit=100` returns newest completions first. Both parameters are optional. The limit accepts 1–512 entries. The response includes `capacity`, `dlq_supported`, `dlq_summary`, `dlq_topics`, `can_replay` and an `items` array. Only a replay credential on a supported transport returns `can_replay: true`.
+`GET /api/events?correlation_id=req-57&limit=100` returns newest completions first. Both parameters are optional. The limit accepts 1–512 entries. The response includes `capacity`, `dlq_supported`, `dlq_summary`, `dlq_review`, `dlq_topics`, `can_replay` and an `items` array. Only a replay credential on a supported transport returns `can_replay: true`.
 
 | Field | Meaning |
 | --- | --- |
@@ -86,7 +86,7 @@ The summary and the current page are separate reads. Counts can change between t
 1. Choose a topic listed in `dlq_topics`. Only inputs registered on the shared SQL subscriber are eligible. A custom subscriber does not grant access to data for the same topic in the default transport.
 2. Read `GET /api/dlq?topic=orders.created&limit=25&offset=0`. The response has `topic`, `total` and `items`. Each row has a string `id`, `message_id`, `correlation_id`, `failed_at` and `retry_count`. Pages are newest first. Limits range from 1 to 100 and offsets from 0 to 1,000,000. Refresh after a replay because rows can move between pages.
 3. Check the original failure in your trusted application logs. Fix the cause and confirm any external side effects are idempotent.
-4. Send `POST /api/dlq/42/replay?topic=orders.created` with the selected queue row ID and no body. A 200 response such as `{"id":"42","topic":"orders.created","state":"replayed"}` confirms the atomic move back to the original queue. Follow the correlation ID to check the business outcome.
+4. Use **Review** and confirm the selected delivery. API clients should [send the reviewed revision](#confirm-the-reviewed-delivery) with `POST /api/dlq/42/replay?topic=orders.created&revision=…` and no body. A 200 response such as `{"id":"42","topic":"orders.created","state":"replayed"}` confirms the atomic move back to the original queue. Follow the correlation ID to check the business outcome.
 
 Authenticated replay requests emit an info-level `Dead-letter replay` record with `topic`, `queue_id` and `result`. Unknown topics and malformed identifiers are omitted from the values. Use your access proxy to attribute an action to an individual when multiple operators share a role.
 
@@ -100,8 +100,34 @@ These identity guarantees apply to `ReplayDeadLetter` and the protected HTTP rou
 | 401 or 403 | Check the bearer token, its role and the same-origin browser policy |
 | 404 | Operations may be disabled, the topic may be unavailable, or another operator moved the row |
 | 409 | The original message ID is already active. Wait for it to finish and refresh |
-| 501 | The event subscriber does not support native queue management |
+| 412 | The delivery changed since the operator reviewed it. Inspect the new record. |
+| 501 | The subscriber does not implement the requested queue capability. |
 | 503 | Check service readiness and the SQL transport before retrying |
+
+### Find one delivery
+
+A request ID can appear on several topics. Start with **Correlation ID** and paste the value returned by your API. Search the selected queue, then choose another topic to keep the same filter. Use **Message ID** to isolate one branch or **Queue ID** for one numbered entry. **Clear** resets the filter. From a failed row in **Live flow**, **Find in dead letters** opens the registered queue and searches for its message ID. A failure can still be retrying or already resolved.
+
+[![Searching a queue by correlation ID with a read-only token](../assets/queue-lookup.png)](../assets/queue-lookup.png)
+
+Select **Export page** to save just the current page. The JSON contains `captured_at`, `topic`, `filter`, `offset`, `limit`, the matching `total` and `items`. Filtering happens before counting and paging. The queue summary above it always shows all pending deliveries in the registered topics. Share exports only with people allowed to see the identifiers.
+
+For other clients, `dlq_review: true` in `GET /api/events` indicates support for exact lookup and conditional replay. Pass **one** of `id`, `message_id` and `correlation_id` to `GET /api/dlq` alongside `topic`. For example, `GET /api/dlq?topic=labels.print&correlation_id=parcel-1001&limit=20`. Matching is literal and case-sensitive. Use the complete visible ID, URL-encoded. Keep queue IDs as decimal strings, including in JavaScript. An unfiltered page works with older services. A custom subscriber can implement [`transport.DLQReview`](../transport/review.go) to support exact lookup and conditional replay.
+
+### Confirm the reviewed delivery
+
+New native SQL services return a 64-character `revision` on rows with displayable identifiers. The dashboard sends it with the operator’s replay request. A manual client should do the same, using the current row’s values for `QUEUE_ID`, `TOPIC` and `REVISION`. Supply the operator credential separately. The following request moves one real delivery.
+
+```sh
+printf 'Authorization: Bearer %s\n' "$PROTOFLOW_OPERATIONS_TOKEN" | \
+  curl --silent --show-error --fail-with-body --request POST --header @- \
+  --url-query "topic=$TOPIC" --url-query "revision=$REVISION" \
+  "http://127.0.0.1:8081/api/dlq/$QUEUE_ID/replay"
+```
+
+The revision covers the topic, row ID, message ID, correlation ID, failure time and retry count. It is checked inside the transaction that moves the row. It does not cover payload bytes or authenticate a caller. A changed snapshot returns `412` and leaves the queues untouched. Re-read and review it. Never silently retry without a revision. A missing row returns `404`. A read credential cannot replay a row, even with its revision.
+
+The original topic-and-row request remains available to older clients and does not check the reviewed metadata. Upgrade all dashboard instances and clients before relying on the conditional behavior. No queue schema migration is required.
 
 ### Slow workers and restarts
 
