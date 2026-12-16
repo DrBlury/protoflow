@@ -71,6 +71,8 @@ Each process retains its latest 512 completions in memory. Restarting clears the
 
 The native dead-letter queue belongs to the **event transport**. Using SQLite or PostgreSQL only as an application database does not enable replay. A successful poison-queue forward or CloudEvent `.dead` publication acknowledges the input and sends it to a separate topic. Those forwards appear as `poisoned` in the trace and follow their own consumer workflow.
 
+[Choose a delivery limit](configuration/README.md#sql-delivery-limits) with `Config.SQLMaxDeliver`. Set it to `1` to move to dead letters on the first negative acknowledgement. In the absence of an override, SQLite allows one delivery and PostgreSQL allows four. Retries inside the middleware happen separately. A replay resets the transport retry count.
+
 ![The parcel dashboard shows four input topics and one label waiting for review](../assets/dead-letters.png)
 
 For native SQL queues, **Dead letters** opens the first topic with work. Select a queue in the summary to switch topics. Refreshes preserve your selection even when another operator empties the queue.
@@ -130,6 +132,8 @@ The revision covers the topic, row ID, message ID, correlation ID, failure time 
 The original topic-and-row request remains available to older clients and does not check the reviewed metadata. Upgrade all dashboard instances and clients before relying on the conditional behavior. No queue schema migration is required.
 
 ### Slow workers and restarts
+
+PostgreSQL computes message availability on the database clock, including explicit delays. The poller and lease checks use that same clock. A difference between publisher and database clocks no longer postpones immediate messages.
 
 SQLite and PostgreSQL workers renew an active delivery every third of the lease period, including while waiting for a handler to accept it. The default lease is 30 seconds. On PostgreSQL, `postgres.Config.LockTimeout` controls the period. If a worker stops renewing, another poller can claim the row after expiry. Each acknowledgement, retry, release and dead-letter move must match the current claim. A late response from the old worker cannot settle its replacement's delivery.
 

@@ -18,6 +18,25 @@ import (
 	"github.com/drblury/protoflow/transport/internal/lease"
 )
 
+// Compare the inserted availability to the start of the actual INSERT,
+// independent of host clock skew, network latency or scheduler delays.
+func checkPostgresSchedule(t *testing.T, db *sql.DB, quoted string, a *Transport) {
+	t.Helper()
+	_, err := db.Exec("ALTER TABLE " + quoted + ".messages ADD COLUMN observed_at TIMESTAMPTZ DEFAULT statement_timestamp()")
+	require.NoError(t, err)
+	topic := "delays." + rand.Text()
+	now := message.NewMessage(rand.Text(), []byte("clock"))
+	later := message.NewMessage(rand.Text(), []byte("clock"))
+	later.Metadata.Set("protoflow_delay", "2.250000001s")
+	require.NoError(t, a.Publish(topic, now, later))
+	for id, want := range map[string]int64{now.UUID: 0, later.UUID: 2_250_001} {
+		var got int64
+		err = db.QueryRow("SELECT (EXTRACT(EPOCH FROM (available_at-observed_at))*1000000)::bigint FROM "+quoted+".messages WHERE uuid=$1", id).Scan(&got)
+		require.NoError(t, err)
+		require.Equal(t, want, got, "delay from PostgreSQL clock in microseconds")
+	}
+}
+
 func TestPostgresLease(t *testing.T) {
 	url := os.Getenv("PROTOFLOW_TEST_POSTGRES_URL")
 	if url == "" {
@@ -43,6 +62,7 @@ func TestPostgresLease(t *testing.T) {
 	b, err := New(cfg, watermill.NopLogger{})
 	require.NoError(t, err)
 	defer b.Close()
+	checkPostgresSchedule(t, admin, quoted, a)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	topic := "lease." + rand.Text()

@@ -44,7 +44,11 @@ func Build(ctx context.Context, cfg transport.Config, logger watermill.LoggerAda
 		ConnectionString: cfg.GetPostgresURL(),
 	}
 
-	t, err := New(config, logger)
+	maxDeliver, err := transport.SQLDeliveryLimit(cfg)
+	if err != nil {
+		return transport.Transport{}, err
+	}
+	t, err := newTransport(config, logger, maxDeliver)
 	if err != nil {
 		return transport.Transport{}, err
 	}
@@ -120,11 +124,18 @@ var schemaIdentifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$]{0,62}$`)
 
 // New creates a new PostgreSQL-based transport.
 func New(cfg Config, logger watermill.LoggerAdapter) (*Transport, error) {
+	return newTransport(cfg, logger, 0)
+}
+
+func newTransport(cfg Config, logger watermill.LoggerAdapter, maxDeliver int) (*Transport, error) {
 	if cfg.ConnectionString == "" {
 		return nil, fmt.Errorf("PostgreSQL connection string is required")
 	}
 
 	cfg = cfg.withDefaults()
+	if maxDeliver > 0 {
+		cfg.MaxRetries = maxDeliver - 1
+	}
 	if !schemaIdentifier.MatchString(cfg.SchemaName) {
 		return nil, fmt.Errorf("invalid PostgreSQL schema identifier")
 	}
@@ -231,7 +242,7 @@ func (t *Transport) Publish(topic string, messages ...*message.Message) error {
 
 	stmt, err := tx.Prepare(fmt.Sprintf(`
 		INSERT INTO %s.messages (uuid, topic, payload, metadata, available_at)
-		VALUES ($1, $2, $3, $4, $5)
+		VALUES ($1, $2, $3, $4, statement_timestamp() + $5 * INTERVAL '1 microsecond')
 	`, t.config.SchemaName))
 	if err != nil {
 		return fmt.Errorf("failed to prepare statement: %w", err)
@@ -244,14 +255,21 @@ func (t *Transport) Publish(topic string, messages ...*message.Message) error {
 			return fmt.Errorf("failed to marshal metadata: %w", err)
 		}
 
-		availableAt := time.Now().UTC()
-		if delayStr := msg.Metadata.Get("protoflow_delay"); delayStr != "" {
-			if delay, err := time.ParseDuration(delayStr); err == nil {
-				availableAt = availableAt.Add(delay)
+		// The same database clock drives publication, polling and renewal.
+		// An application clock ahead of PostgreSQL can otherwise leave even a
+		// newly committed, immediate delivery in the future. Round positive
+		// sub-microsecond delays up to PostgreSQL timestamp precision.
+		var delayMicros int64
+		if raw := msg.Metadata.Get("protoflow_delay"); raw != "" {
+			if delay, err := time.ParseDuration(raw); err == nil {
+				delayMicros = delay.Microseconds()
+				if delay%time.Microsecond > 0 {
+					delayMicros++
+				}
 			}
 		}
 
-		_, err = stmt.Exec(msg.UUID, topic, msg.Payload, metadata, availableAt)
+		_, err = stmt.Exec(msg.UUID, topic, msg.Payload, metadata, delayMicros)
 		if err != nil {
 			return fmt.Errorf("failed to insert message: %w", err)
 		}

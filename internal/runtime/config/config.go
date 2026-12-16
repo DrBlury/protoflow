@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/drblury/protoflow/transport"
 )
 
 // Config groups the Pub/Sub settings required to initialise the Service. Each
@@ -52,6 +54,11 @@ type Config struct {
 	// SQLiteFile is the path to the SQLite database file.
 	// Use ":memory:" for an in-memory database (useful for testing).
 	SQLiteFile string
+
+	// SQLMaxDeliver includes the first native SQLite or PostgreSQL delivery.
+	// Zero retains the transport default. Set one for immediate dead-letter
+	// handling on a negative acknowledgement. See transport.SQLDeliveryLimit.
+	SQLMaxDeliver int
 
 	// PostgreSQL configuration.
 	// PostgresURL is the PostgreSQL connection string.
@@ -121,6 +128,7 @@ func (c *Config) GetHTTPMaxMessageBytes() int64 { return c.HTTPMaxMessageBytes }
 func (c *Config) GetHTTPServerAddress() string  { return c.HTTPServerAddress }
 func (c *Config) GetHTTPPublisherURL() string   { return c.HTTPPublisherURL }
 func (c *Config) GetIOFile() string             { return c.IOFile }
+func (c *Config) GetSQLMaxDeliver() int         { return c.SQLMaxDeliver }
 func (c *Config) GetSQLiteFile() string         { return c.SQLiteFile }
 func (c *Config) GetPostgresURL() string        { return c.PostgresURL }
 func (c *Config) GetAWSRegion() string          { return c.AWSRegion }
@@ -202,6 +210,12 @@ func (c *Config) Validate() error {
 	var errs []error
 
 	errs = append(errs, c.validateTransport()...)
+	switch strings.ToLower(c.PubSubSystem) {
+	case "sqlite", "postgres", "postgresql":
+		if _, err := transport.SQLDeliveryLimit(c); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	errs = append(errs, c.validateRetry()...)
 	errs = append(errs, c.validatePorts()...)
 	errs = append(errs, c.validateOperations()...)

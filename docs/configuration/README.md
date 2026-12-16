@@ -165,6 +165,29 @@ msg.Metadata.Set("protoflow_delay", "5m")   // Process after 5 minutes
 
 Set `PostgresURL` to a PostgreSQL connection string. Protoflow creates its queue tables in the `protoflow` schema. The database role must be able to create that schema and the tables on initial startup.
 
+### SQL delivery limits
+
+`Config.SQLMaxDeliver` counts **total native deliveries**, including the initial delivery. For the built-in SQLite and PostgreSQL transports, set it to 1 through 16. Zero retains the transport default. The limit applies when the subscriber returns a negative acknowledgement. A successful poison forward takes a separate path. Leave `PoisonQueue` empty to use native dead letters.
+
+| Setting | SQLite | PostgreSQL |
+| --- | --- | --- |
+| `0` or omitted | 1 delivery | 4 deliveries |
+| `1` | Move on first failed delivery | Move on first failed delivery |
+| `2` | Retry once after a second | Retry once after a second |
+
+```go
+cfg := &protoflow.Config{
+    PubSubSystem:    "sqlite",
+    SQLiteFile:     "queue.db",
+    SQLMaxDeliver:  2,
+    RetryMaxRetries: 1,
+}
+```
+
+With the default middleware and a retryable error, this example can call a persistently failing handler four times. Each of the two deliveries gets its first call and one retry. The trace records two failures. The dead letter has `retry_count: 1` because it counts native redeliveries. SQLite waits 1, 2, 3 seconds and so on. PostgreSQL waits 1, 2, 4 seconds and so on. Polling and processing can increase the elapsed time.
+
+Setting `RetryMaxRetries` to zero in Protoflow’s default chain selects the library default of five retries. For a single handler invocation on each delivery, install a custom chain without retry middleware. Configure every worker sharing the queue consistently. Lease expiry, a worker crash or a manual replay can cause additional work. Keep side effects idempotent and [verify replay by message ID](../operations.md#recover-a-delivery).
+
 ## Service lifecycle
 
 Use `TryNewService` for configuration, transport and middleware construction errors. The HTTP message transport binds during construction. Register handlers, HTTP routes and middleware before `Start`. Check every registration error. Handler names must be unique. Dispose of an unused service with `Stop` if registration fails.
@@ -211,7 +234,8 @@ For a host-managed shutdown, mark the API unavailable first. Drain outstanding r
 | `PoisonQueue` | Optional queue for unprocessable messages. Empty disables the default poison middleware. |
 | `HTTPBindHost` | Numeric IPv4 or IPv6 address for the dashboard and HTTP handlers. Empty listens on all interfaces. |
 | `MetricsBindHost` | Optional address for a separate metrics listener. Shared dashboard and metrics ports require the same address. |
-| `RetryMaxRetries` | Max retry attempts (default: 5) |
+| `RetryMaxRetries` | Additional attempts in one delivery for the default retry middleware. Zero uses five. |
+| `SQLMaxDeliver` | [Total native SQL deliveries](#sql-delivery-limits) before moving a negatively acknowledged row to dead letters. |
 | `RetryInitialInterval` | Initial retry delay (default: 1s) |
 | `RetryMaxInterval` | Max retry backoff (default: 16s) |
 | `MetricsEnabled` | Enable Prometheus metrics |

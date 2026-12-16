@@ -9,6 +9,17 @@ import (
 	"time"
 )
 
+func TestSQLDeliveryLimit(t *testing.T) {
+	for _, driver := range []string{"sqlite", "postgres", "postgresql"} {
+		for _, n := range []int{-1, 0, 1, 2, 16, 17} {
+			c := Config{PubSubSystem: driver, SQLMaxDeliver: n, PostgresURL: "postgres://localhost/example"}
+			if (c.Validate() == nil) != (n >= 0 && n <= 16) {
+				t.Errorf("%s SQLMaxDeliver %d: %v", driver, n, c.Validate())
+			}
+		}
+	}
+}
+
 func TestConfigStringRedaction(t *testing.T) {
 	cfg := Config{
 		AWSAccessKeyID:     "my-access-key",

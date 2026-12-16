@@ -40,9 +40,18 @@ func TestOperationsNativeDLQ(t *testing.T) {
 					t.Skip("use scripts/test-brokers.sh for disposable PostgreSQL")
 				}
 			}
-			for _, test := range []struct{ name, supplied string }{{"supplied", "req-57"}, {"generated", ""}} {
+			for _, test := range []struct {
+				name, supplied string
+				limit, retries int
+			}{
+				{"supplied", "req-57", 0, 0}, {"generated", "", 0, 0},
+				{"first_failure", "one", 1, 0}, {"retry_once", "twice", 2, 0},
+				{"handler_and_queue", "layered", 2, 1},
+			} {
 				t.Run(test.name, func(t *testing.T) {
 					instance := *cfg
+					instance.SQLMaxDeliver = test.limit
+					instance.RetryMaxRetries = test.retries
 					checkNativeDLQ(t, &instance, test.supplied)
 				})
 			}
@@ -58,18 +67,24 @@ func checkNativeDLQ(t *testing.T, cfg *configpkg.Config, supplied string) {
 	require.NoError(t, err)
 	cfg.WebUIPort = port
 	audit := &replayAudit{ServiceLogger: newTestLogger()}
+	chain := []MiddlewareRegistration{CorrelationIDMiddleware()}
+	if cfg.RetryMaxRetries > 0 {
+		chain = append(chain, RetryMiddleware(RetryMiddlewareConfig{MaxRetries: cfg.RetryMaxRetries, InitialInterval: time.Millisecond, MaxInterval: time.Millisecond}))
+	}
 	s, err := TryNewService(cfg, audit, ctx, ServiceDependencies{
-		DisableDefaultMiddlewares: true, Middlewares: []MiddlewareRegistration{CorrelationIDMiddleware()},
+		DisableDefaultMiddlewares: true, Middlewares: chain,
 	})
 	require.NoError(t, err)
 	defer s.Stop()
 	topic := "jobs." + ids.CreateULID()
+	var failedCalls atomic.Int32
 	var recovered atomic.Bool
 	deliveries := make(chan *message.Message, 2)
 	require.NoError(t, RegisterMessageHandler(s, MessageHandlerRegistration{
 		Name: "jobs", ConsumeQueue: topic,
 		Handler: func(m *message.Message) ([]*message.Message, error) {
 			if !recovered.Load() {
+				failedCalls.Add(1)
 				return nil, errors.New("private business error")
 			}
 			deliveries <- m.CopyWithContext()
@@ -129,9 +144,15 @@ func checkNativeDLQ(t *testing.T, cfg *configpkg.Config, supplied string) {
 	require.Equal(t, original.UUID, entry.MessageID)
 	require.Equal(t, correlation, entry.CorrelationID)
 	require.False(t, entry.FailedAt.IsZero())
-	if cfg.PubSubSystem == "postgres" {
-		require.Equal(t, 3, entry.RetryCount)
+	expected := cfg.SQLMaxDeliver
+	if expected == 0 {
+		expected = 1
+		if cfg.PubSubSystem == "postgres" {
+			expected = 4
+		}
 	}
+	require.Equal(t, expected-1, entry.RetryCount)
+	require.EqualValues(t, expected*(cfg.RetryMaxRetries+1), failedCalls.Load())
 	require.NotContains(t, operatorRequest(web, "GET", list).Body.String(), "private")
 	require.NotContains(t, operatorRequest(web, "GET", "/api/handlers").Body.String(), "private")
 
@@ -187,7 +208,7 @@ func checkNativeDLQ(t *testing.T, cfg *configpkg.Config, supplied string) {
 		for _, e := range s.operations.recent(traceCapacity, correlation) {
 			counts[e.Kind]++
 		}
-		return counts["published"] == 1 && counts["failed"] > 0 && counts["replayed"] == 1 && counts["processed"] == 1
+		return counts["published"] == 1 && counts["failed"] == expected && counts["replayed"] == 1 && counts["processed"] == 1
 	}, time.Second, 10*time.Millisecond)
 	require.NotContains(t, operatorRequest(web, "GET", "/api/events").Body.String(), "private")
 }

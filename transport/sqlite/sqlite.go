@@ -40,7 +40,11 @@ func Build(ctx context.Context, cfg transport.Config, logger watermill.LoggerAda
 		FilePath: cfg.GetSQLiteFile(),
 	}
 
-	t, err := New(config, logger)
+	maxDeliver, err := transport.SQLDeliveryLimit(cfg)
+	if err != nil {
+		return transport.Transport{}, err
+	}
+	t, err := newTransport(config, logger, maxDeliver)
 	if err != nil {
 		return transport.Transport{}, err
 	}
@@ -97,7 +101,14 @@ type Transport struct {
 
 // New creates a new SQLite-based transport.
 func New(cfg Config, logger watermill.LoggerAdapter) (*Transport, error) {
+	return newTransport(cfg, logger, 0)
+}
+
+func newTransport(cfg Config, logger watermill.LoggerAdapter, maxDeliver int) (*Transport, error) {
 	cfg = cfg.withDefaults()
+	if maxDeliver > 0 {
+		cfg.MaxRetries = maxDeliver - 1
+	}
 
 	db, err := sql.Open("sqlite3", cfg.FilePath+"?_journal_mode=WAL&_busy_timeout=5000")
 	if err != nil {

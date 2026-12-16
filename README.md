@@ -171,6 +171,8 @@ The default chain adds correlation IDs, logs message IDs and sizes, starts OpenT
 
 CloudEvents use `<event-type>.dead` for dead letters. A dead-letter forward retains the original event ID and type. A [routed output](docs/handlers/routing.md#cloudevents) receives a new event ID and the destination type. Each forwarded delivery has its own transport ID. A failed forward returns an error to the router.
 
+Set [`Config.SQLMaxDeliver`](docs/configuration/README.md#sql-delivery-limits) to control how many native deliveries a failing SQLite or PostgreSQL message receives. The same setting works on both. Handler retries run inside each delivery.
+
 See [configuration and delivery settings](docs/configuration/README.md) for retry limits, listener addresses, JetStream durability and custom middleware.
 
 ## Examples
