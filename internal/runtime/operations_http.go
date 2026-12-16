@@ -126,8 +126,9 @@ func (s *Service) serveEvents(w http.ResponseWriter, r *http.Request, canReplay 
 	}
 	_, summary := s.operations.dlq.(transport.DLQCounter)
 	_, review := s.operations.dlq.(transport.DLQReview)
+	_, search := s.operations.dlq.(transport.DLQSearch)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"dlq_summary": summary, "dlq_review": review,
+		"dlq_summary": summary, "dlq_review": review, "dlq_search": search,
 		"items": s.operations.recent(limit, correlation), "capacity": traceCapacity,
 		"dlq_supported": s.operations.dlq != nil, "dlq_topics": s.dlqTopics(),
 		"can_replay": canReplay && s.operations.dlq != nil,
@@ -150,7 +151,9 @@ func (s *Service) dlqTopicStatus(topic string) int {
 // Both roles may see queue sizes. Project the result back onto the
 // subscription set, even when a custom transport returns additional rows.
 func (s *Service) serveDLQSummary(w http.ResponseWriter, r *http.Request, _ bool) {
-	if _, ok := operationQuery(r); !ok {
+	q, ok := operationQuery(r, "id", "message_id", "correlation_id")
+	filter, valid := s.operations.lookup(q)
+	if !ok || !valid {
 		operationError(w, http.StatusBadRequest)
 		return
 	}
@@ -160,7 +163,18 @@ func (s *Service) serveDLQSummary(w http.ResponseWriter, r *http.Request, _ bool
 		return
 	}
 	topics := s.dlqTopics()
-	counts, err := counter.DeadLetterCounts(r.Context(), slices.Clone(topics))
+	var counts map[string]int64
+	var err error
+	if len(q) == 0 {
+		counts, err = counter.DeadLetterCounts(r.Context(), slices.Clone(topics))
+	} else {
+		search, ok := counter.(transport.DLQSearch)
+		if !ok {
+			operationError(w, http.StatusNotImplemented)
+			return
+		}
+		counts, err = search.CountMatchingDeadLetters(r.Context(), slices.Clone(topics), filter)
+	}
 	if err != nil {
 		operationError(w, http.StatusServiceUnavailable)
 		return
@@ -180,11 +194,17 @@ func (s *Service) serveDLQSummary(w http.ResponseWriter, r *http.Request, _ bool
 		items = append(items, queue{topic, n})
 		total += n
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "total": total})
+	reply := map[string]any{"items": items, "total": total}
+	// Echo the validated filter on a search so clients can reject an
+	// unfiltered answer from an older dashboard or intermediate cache.
+	for key, values := range q {
+		reply["filter"] = map[string]string{key: values[0]}
+	}
+	_ = json.NewEncoder(w).Encode(reply)
 }
 
-// A lookup always stays inside one registered topic. It may select one exact
-// identifier, never an arbitrary expression or a partial match.
+// Both the grouped summary and a single queue use one exact identifier.
+// A lookup cannot supply a pattern or combine different filters.
 func (o *operations) lookup(q url.Values) (transport.DeadLetterFilter, bool) {
 	f := transport.DeadLetterFilter{MessageID: q.Get("message_id"), CorrelationID: q.Get("correlation_id")}
 	if raw := q.Get("id"); raw != "" {

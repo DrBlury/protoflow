@@ -117,6 +117,16 @@ func (t *Transport) moveToDLQ(ctx context.Context, claim lease.Claim) error {
 
 // DeadLetterCounts counts only selected input queues in one read.
 func (t *Transport) DeadLetterCounts(ctx context.Context, topics []string) (map[string]int64, error) {
+	return t.CountMatchingDeadLetters(ctx, topics, transport.DeadLetterFilter{})
+}
+
+// CountMatchingDeadLetters finds every subscribed queue holding matching
+// deliveries in a single read, without selecting message bodies.
+func (t *Transport) CountMatchingDeadLetters(ctx context.Context, topics []string, filter transport.DeadLetterFilter) (map[string]int64, error) {
+	where, args, err := dlq.Where(filter, correlation, "?")
+	if err != nil {
+		return nil, err
+	}
 	if len(topics) == 0 {
 		return map[string]int64{}, nil
 	}
@@ -124,8 +134,7 @@ func (t *Transport) DeadLetterCounts(ctx context.Context, topics []string) (map[
 	if err != nil {
 		return nil, err
 	}
-	const q = `SELECT original_topic, COUNT(*) FROM dead_letter_queue
-		WHERE original_topic IN (SELECT value FROM json_each(?))
-		GROUP BY original_topic`
-	return dlq.Counts(ctx, t.db, q, string(values))
+	q := `SELECT original_topic, COUNT(*) FROM dead_letter_queue
+		WHERE original_topic IN (SELECT value FROM json_each(?))` + where + " GROUP BY original_topic"
+	return dlq.Counts(ctx, t.db, q, string(values), args...)
 }

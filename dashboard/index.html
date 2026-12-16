@@ -108,7 +108,7 @@
           <button id="export" title="Download visible event metadata as JSON">Export JSON</button>
         </div>
         <form id="correlate" class="flex">
-          <label for="trace">Correlation ID</label><input id="trace" maxlength="256" placeholder="Follow a single request" autocomplete="off">
+          <label for="trace">Correlation ID</label><input id="trace" placeholder="Follow a single request" autocomplete="off">
           <button type="submit">Follow</button><button type="button" id="reset" hidden>Clear</button>
         </form>
         <div class="box">
@@ -121,7 +121,8 @@
         <p id="unsupported" class="box empty" hidden>Dead-letter review requires a supported SQLite or PostgreSQL message transport. Application database settings alone do not enable replay.</p>
         <div id="review">
           <div class="box queue-summary" id="queue-summary" hidden>
-            <div class="flex"><h2 id="queue-total"></h2><span class="note" id="queue-scope"></span></div>
+            <div class="search-caption" id="queue-query" hidden></div>
+            <div class="flex"><h2 id="queue-total" aria-live="polite"></h2><span class="note" id="queue-scope"></span></div>
             <div id="backlogs" role="group" aria-label="Topics with waiting messages"></div>
           </div>
           <div class="flex filters queue-tools">
@@ -136,7 +137,7 @@
               <option value="message_id">Message ID</option>
               <option value="id">Queue ID</option>
             </select>
-            <label class="find"><svg aria-hidden="true"><use href="#search"/></svg><input id="lookupValue" type="search" aria-label="Exact identifier" placeholder="Exact identifier" maxlength="256" autocapitalize="off" spellcheck="false"><kbd>/</kbd></label>
+            <label class="find"><svg aria-hidden="true"><use href="#search"/></svg><input id="lookupValue" type="search" aria-label="Exact identifier" placeholder="Exact identifier" autocapitalize="off" spellcheck="false"><kbd>/</kbd></label>
             <button class="primary" type="submit" id="lookupFind">Find</button>
             <button type="button" id="lookupClear" hidden>Clear</button>
           </form>

@@ -36,13 +36,13 @@ go run ./examples/operations
 ```
 
 1. Open [the console](http://127.0.0.1:8081/). The demo prints the path of a private token file. If you already set `PROTOFLOW_OPERATIONS_TOKEN`, use that credential.
-2. Select **Dead letters** and unlock the console. The [queue summary](assets/dead-letters.png) shows one waiting message on `labels.print`. Choose **Correlation ID**, find `parcel-1001` and choose **Review**.
+2. Select **Dead letters** and unlock the console. The [queue summary](assets/dead-letters.png) shows one waiting message on `labels.print`. Choose **Correlation ID**, enter `parcel-1001`, then **Find across topics**. Select **Review** on the matching label.
 3. Confirm **Replay message**. Under **Live flow**, enter `parcel-1001` and choose **Follow**. Select the `labels.print` row to isolate the original failure, replay and successful delivery. **Export JSON** saves the visible event metadata.
 4. Stop with Ctrl+C to remove the disposable queue.
 
 [![One live request has three message IDs. The label keeps its ID through failure, replay and processing.](assets/parcel-trace.png)](docs/operations.md)
 
-[Find a failed delivery](docs/operations.md#find-one-delivery) by request, message or exact queue ID. Export a page of metadata for a teammate. On native SQL queues, the updated dashboard checks the reviewed row inside the replay transaction.
+[Find a failed delivery](docs/operations.md#find-one-delivery) by request, message or exact queue ID. One search checks every input registered on the shared SQL transport, even after a process restart clears Live flow. Export the selected page of metadata for a teammate. Replay checks one reviewed row inside the database transaction.
 
 The [console](docs/operations.md#enable-the-console) is optional. Its public summary shows handler statistics. Traces require a separate read or replay credential and retain the last **512 completions per process**. Payloads and raw errors stay out of the feed. A restart clears the in-memory history. Queue review and replay use native SQLite or PostgreSQL **message transports**.
 

@@ -83,11 +83,21 @@ func (t *Transport) replayDeadLetter(ctx context.Context, topic string, id int64
 
 // DeadLetterCounts counts only selected input queues in one read.
 func (t *Transport) DeadLetterCounts(ctx context.Context, topics []string) (map[string]int64, error) {
+	return t.CountMatchingDeadLetters(ctx, topics, transport.DeadLetterFilter{})
+}
+
+// CountMatchingDeadLetters finds every subscribed queue holding matching
+// deliveries in a single read, without selecting message bodies.
+func (t *Transport) CountMatchingDeadLetters(ctx context.Context, topics []string, filter transport.DeadLetterFilter) (map[string]int64, error) {
+	where, args, err := dlq.Where(filter, correlation, "$2")
+	if err != nil {
+		return nil, err
+	}
 	if len(topics) == 0 {
 		return map[string]int64{}, nil
 	}
 	// #nosec G201 -- The schema is validated when the transport is created.
 	q := fmt.Sprintf(`SELECT original_topic, COUNT(*) FROM %s.dead_letter_queue
-		WHERE original_topic = ANY($1) GROUP BY original_topic`, t.config.SchemaName)
-	return dlq.Counts(ctx, t.db, q, pq.Array(topics))
+		WHERE original_topic = ANY($1)`, t.config.SchemaName) + where + " GROUP BY original_topic"
+	return dlq.Counts(ctx, t.db, q, pq.Array(topics), args...)
 }

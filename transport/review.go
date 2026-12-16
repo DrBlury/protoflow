@@ -62,3 +62,13 @@ type DLQReview interface {
 	FindDeadLetters(ctx context.Context, topic string, filter DeadLetterFilter, limit, offset int) (items []DeadLetter, total int64, err error)
 	ReplayReviewedDeadLetter(ctx context.Context, topic string, id int64, revision string) (DeadLetter, error)
 }
+
+// DLQSearch adds one scoped, grouped lookup to the queue summary. Matching
+// uses the same exact identifiers as FindDeadLetters. Only topics from the
+// supplied subscription set are eligible, including when it is empty.
+// The zero filter returns the same counts as DeadLetterCounts.
+type DLQSearch interface {
+	DLQCounter
+	DLQReview
+	CountMatchingDeadLetters(ctx context.Context, topics []string, filter DeadLetterFilter) (map[string]int64, error)
+}

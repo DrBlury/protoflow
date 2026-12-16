@@ -160,7 +160,7 @@ async function groupedCount(browser, origin, engine) {
 }
 
 // Read-only operators can locate a delivery from either direction. A search
-// happens on the transport, while all queue totals remain unfiltered.
+// matches across all subscribed topics before opening one queue.
 async function inspectQueue(p, tag, reader) {
   const get = (id) => p.locator("#" + id);
   const entry = get("queue").locator(".letter");
@@ -170,6 +170,8 @@ async function inspectQueue(p, tag, reader) {
     await field.fill(value);
     await get("lookupFind").click();
   };
+  await search("message_id", "x".repeat(257));
+  assert.equal(await field.evaluate((n) => n.validity.valid), false);
   await search("id", "9223372036854775808");
   assert.equal(await field.evaluate((n) => n.validity.valid), false);
   await search("message_id", reader);
@@ -177,8 +179,39 @@ async function inspectQueue(p, tag, reader) {
   await search("id", "9007199254740993");
   await get("queueCount").filter({ hasText: "0 matches" }).waitFor();
   assert.ok(await get("queueExport").isDisabled());
-  assert.equal(await get("queue-total").textContent(), "1 waiting for review");
+  assert.equal(
+    await get("queue-total").textContent(),
+    "No matching deliveries",
+  );
+  assert.equal(
+    await get("queue-scope").textContent(),
+    "0 of 4 input topics with matches",
+  );
+  assert.equal(await get("backlogs").locator("button").count(), 0);
+  await get("topic").selectOption("orders.web");
+  await get("queueCount").filter({ hasText: "0 matches" }).waitFor();
+  const summary = p.waitForRequest(
+    (r) =>
+      new URL(r.url()).pathname === "/api/dlq/summary" &&
+      new URL(r.url()).searchParams.get("correlation_id") === "parcel-1001",
+  );
   await search("correlation_id", "parcel-1001");
+  assert.equal((await summary).method(), "GET");
+  await get("queue-total").filter({ hasText: "1 matching delivery" }).waitFor();
+  assert.equal(
+    await get("queue-query").textContent(),
+    "Correlation ID · parcel-1001",
+  );
+  assert.equal(await get("topic").inputValue(), "labels.print");
+  // Once the first match is selected, explicit choices survive polling.
+  await get("topic").selectOption("orders.shop");
+  await get("queueCount").filter({ hasText: "0 matches" }).waitFor();
+  await get("refresh").click();
+  await get("queueCount").filter({ hasText: "0 matches" }).waitFor();
+  assert.equal(await get("topic").inputValue(), "orders.shop");
+  await get("backlogs")
+    .getByRole("button", { name: /labels\.print/ })
+    .click();
   await get("queueCount").filter({ hasText: "1 match" }).waitFor();
   await capture(p, "lookup", tag);
   const saving = p.waitForEvent("download");
@@ -212,6 +245,15 @@ async function inspectQueue(p, tag, reader) {
     .getByRole("button", { name: "Follow correlation parcel-1001" })
     .click();
   await get("flowTitle").filter({ hasText: "timeline" }).waitFor();
+  await p
+    .getByRole("button", { name: "Check all queues for request parcel-1001" })
+    .click();
+  await get("queueCount").filter({ hasText: "1 match" }).waitFor();
+  assert.equal(await get("lookupKind").inputValue(), "correlation_id");
+  assert.equal(await field.inputValue(), "parcel-1001");
+  await entry
+    .getByRole("button", { name: "Follow correlation parcel-1001" })
+    .click();
   const jump = p
     .getByRole("button", {
       name: "Find in dead letters for message " + one.message_id,
@@ -225,6 +267,8 @@ async function inspectQueue(p, tag, reader) {
   await get("lookupClear").click();
   await get("queueCount").filter({ hasText: "1 total" }).waitFor();
   assert.equal(await field.inputValue(), "");
+  assert.equal(await get("queue-total").textContent(), "1 waiting for review");
+  assert.equal(await get("queue-query").textContent(), "");
   return one.revision;
 }
 

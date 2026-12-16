@@ -1094,6 +1094,25 @@ dialog .flex {
 .queue-summary {
   padding: 21px 22px;
 }
+.queue-summary .search-caption {
+  font: 13px/1.5 var(--mono);
+  color: var(--aqua);
+  margin-bottom: 8px;
+  overflow-wrap: anywhere;
+}
+.trace-title strong {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.trace-title button {
+  margin-left: auto;
+  white-space: normal;
+}
+@media (max-width: 620px) {
+  .trace-title button {
+    margin-left: 0;
+  }
+}
 .queue-summary .flex {
   flex-wrap: wrap;
   gap: 5px 16px;
@@ -1243,6 +1262,10 @@ dialog .flex {
   #selection dd {
     font-size: 12px;
   }
+  #lookup button {
+    white-space: normal;
+  }
+  #lookup #lookupFind { flex: 2; }
   #review .queue-tools button,
   #lookup button {
     flex: 1;

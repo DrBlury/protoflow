@@ -140,6 +140,16 @@ func checkNativeDLQ(t *testing.T, cfg *configpkg.Config, supplied string) {
 	}
 	checkCounts(1)
 	entry := page.Items[0]
+	checkSearch := func(key, value string, n int) {
+		t.Helper()
+		w := operatorRequest(web, "GET", "/api/dlq/summary?"+key+"="+url.QueryEscape(value))
+		require.Equal(t, http.StatusOK, w.Code)
+		require.JSONEq(t, fmt.Sprintf(`{"filter":{%q:%q},"items":[{"topic":%q,"count":%d},{"topic":%q,"count":0}],"total":%d}`, key, value, topic, n, topic+".other", n), w.Body.String())
+	}
+	checkSearch("id", strconv.FormatInt(entry.ID, 10), 1)
+	checkSearch("message_id", original.UUID, 1)
+	checkSearch("correlation_id", correlation, 1)
+	checkSearch("correlation_id", correlation+"X", 0)
 	require.Positive(t, entry.ID)
 	require.Equal(t, original.UUID, entry.MessageID)
 	require.Equal(t, correlation, entry.CorrelationID)
@@ -173,6 +183,7 @@ func checkNativeDLQ(t *testing.T, cfg *configpkg.Config, supplied string) {
 	reviewed := checkDeliveryLookup(t, web, list, replay, topic, entry)
 	checkReplayRace(t, web, reviewed, topic, entry.ID)
 	checkCounts(0)
+	checkSearch("correlation_id", correlation, 0)
 	var successes, scrubbed int
 	for _, row := range audit.results() {
 		require.Len(t, row, 3)
@@ -293,11 +304,13 @@ func checkLiveTrace(t *testing.T, port int, topic string) {
 	require.Equal(t, 200, res.StatusCode)
 	var feed struct {
 		Review    bool     `json:"dlq_review"`
+		Search    bool     `json:"dlq_search"`
 		Supported bool     `json:"dlq_supported"`
 		Topics    []string `json:"dlq_topics"`
 	}
 	require.NoError(t, json.Unmarshal(body, &feed))
 	require.True(t, feed.Review)
+	require.True(t, feed.Search)
 	require.True(t, feed.Supported)
 	require.Equal(t, []string{topic, topic + ".other"}, feed.Topics)
 }

@@ -56,6 +56,25 @@ func TestDeliveryLookupWithheldIdentity(t *testing.T) {
 	}
 }
 
+func TestOlderSummaryCannotAnswerSearch(t *testing.T) {
+	// This subscriber offers plain counts and single-topic review only.
+	// An accidental fallback to an unfiltered count would call a nil method.
+	var legacy struct {
+		transport.DLQCounter
+		transport.DLQReview
+	}
+	s := &Service{operations: newOperations("", readerKey(), nil)}
+	s.operations.dlq = legacy
+	w := httptest.NewRecorder()
+	s.serveEvents(w, httptest.NewRequest("GET", "/api/events", nil), false)
+	require.Contains(t, w.Body.String(), `"dlq_search":false`)
+	require.Contains(t, w.Body.String(), `"dlq_review":true`)
+	w = httptest.NewRecorder()
+	s.serveDLQSummary(w, httptest.NewRequest("GET", "/api/dlq/summary?correlation_id=parcel-1", nil), false)
+	require.Equal(t, http.StatusNotImplemented, w.Code)
+	require.NotContains(t, w.Body.String(), "parcel-1")
+}
+
 func TestOperationsTokenRoles(t *testing.T) {
 	for _, cfg := range []*configpkg.Config{
 		{OperationsReadToken: readerKey()},
@@ -101,6 +120,17 @@ func TestOperationsTokenRoles(t *testing.T) {
 			require.Equal(t, http.StatusMethodNotAllowed, request("POST", summary, readerKey()).Code)
 			require.Equal(t, http.StatusBadRequest, request("GET", summary+"?all=true", readerKey()).Code)
 			require.JSONEq(t, `{"items":[{"topic":"jobs","count":0}],"total":0}`, request("GET", summary, readerKey()).Body.String())
+			require.Contains(t, read.Body.String(), `"dlq_search":true`)
+			filtered := request("GET", summary+"?correlation_id=parcel-1", readerKey())
+			require.Equal(t, http.StatusOK, filtered.Code)
+			require.JSONEq(t, `{"filter":{"correlation_id":"parcel-1"},"items":[{"topic":"jobs","count":0}],"total":0}`, filtered.Body.String())
+			for _, q := range []string{
+				"?id=0", "?id=01", "?id=9223372036854775808", "?id=1&id=1",
+				"?message_id=", "?correlation_id=a%20b", "?id=1&message_id=x",
+				"?correlation_id=" + readerKey(), "?topic=jobs", "?limit=1",
+			} {
+				require.Equal(t, http.StatusBadRequest, request("GET", summary+q, readerKey()).Code)
+			}
 			if writer == "" {
 				require.Equal(t, http.StatusUnauthorized, request("GET", "/api/events", operatorKey()).Code)
 			} else {

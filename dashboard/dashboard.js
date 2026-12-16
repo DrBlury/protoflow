@@ -307,6 +307,8 @@
     snapshot,
     filter,
     pendingTopic,
+    chooseMatch = false,
+    groupedSearch = false,
     reviewable = new Set(),
     busy = false;
   const lookupLabels = {
@@ -352,6 +354,7 @@
     token = "";
     correlation = "";
     reviewable.clear();
+    groupedSearch = false;
     pendingTopic = undefined;
     lookup("correlation_id", "");
     $("lookup").hidden = true;
@@ -461,8 +464,30 @@
     const header = el("div", "trace-title");
     header.append(
       el("strong", "", correlation),
-      el("span", "", groups.size + " message IDs in the window"),
+      el(
+        "span",
+        "",
+        groups.size +
+          (groups.size === 1 ? " message ID" : " message IDs") +
+          " in the window",
+      ),
     );
+    if (groupedSearch && reviewable.size) {
+      const request = correlation;
+      header.append(
+        action(
+          "Check all queues",
+          () => {
+            if (!token || !groupedSearch || !request || request !== correlation)
+              return;
+            pendingTopic = undefined;
+            lookup("correlation_id", request);
+            location.hash = "dead-letters";
+          },
+          "Check all queues for request " + request,
+        ),
+      );
+    }
     fragment.append(header);
     const lanes = el("div", "lanes");
     const selected = $("eventSearch").value;
@@ -653,6 +678,8 @@
   function lookup(key, value) {
     offset = 0;
     filter = value ? { key, value } : undefined;
+    chooseMatch = !!value;
+    clearSummary();
     $("lookupValue").value = value;
     $("lookupKind").value = key;
     $("lookupClear").hidden = !value;
@@ -749,6 +776,8 @@
       items,
     };
     $("queueExport").disabled = !items.length;
+    if (filter && groupedSearch)
+      $("queueTitle").textContent = "Topic · " + topic;
     $("queueCount").textContent =
       count(page.total) +
       (filter ? (page.total === 1 ? " match" : " matches") : " total");
@@ -797,7 +826,9 @@
           "div",
           "empty",
           filter
-            ? "No matching delivery on this topic. Check the identifier, another topic or a recent replay."
+            ? groupedSearch && !$("backlogs").children.length
+              ? "No matching delivery in the registered queues. Check the identifier or clear the search to see all waiting messages."
+              : "No matching delivery on this topic. Check the identifier, another topic or a recent replay."
             : "No messages waiting for review on this topic.",
         ),
       );
@@ -805,23 +836,35 @@
   }
   function clearSummary() {
     $("queue-summary").hidden = true;
-    for (const id of ["queue-total", "queue-scope", "backlogs"])
+    $("queue-query").hidden = true;
+    for (const id of ["queue-total", "queue-scope", "backlogs", "queue-query"])
       $(id).replaceChildren();
   }
-  function showSummary(counts) {
+  function showSummary(counts, active) {
     const waiting = Array.from(counts).filter(([, n]) => n > 0);
     const total = waiting.reduce((sum, [, n]) => sum + n, 0);
     $("queue-summary").hidden = false;
-    $("queue-total").textContent = total
-      ? count(total) + " waiting for review"
-      : "All queues clear";
+    $("queue-query").hidden = !active;
+    $("queue-query").textContent = active
+      ? lookupLabels[active.key] + " · " + active.value
+      : "";
+    const heading = active
+      ? total
+        ? count(total) +
+          (total === 1 ? " matching delivery" : " matching deliveries")
+        : "No matching deliveries"
+      : total
+        ? count(total) + " waiting for review"
+        : "All queues clear";
+    if ($("queue-total").textContent !== heading)
+      $("queue-total").textContent = heading;
     $("queue-scope").textContent =
       count(waiting.length) +
       " of " +
       count(counts.size) +
       " input " +
       (counts.size === 1 ? "topic" : "topics") +
-      " with dead letters";
+      (active ? " with matches" : " with dead letters");
     const frag = document.createDocumentFragment();
     for (const [topic, n] of waiting) {
       const button = action(
@@ -857,6 +900,8 @@
     const topics = data.dlq_topics || [];
     const checked = data.dlq_review === true;
     reviewable = new Set(checked ? topics : []);
+    groupedSearch =
+      checked && data.dlq_summary === true && data.dlq_search === true;
     if (tab === "stream") {
       events = data.items;
       $("flowNote").textContent =
@@ -868,6 +913,10 @@
     }
     const supported = data.dlq_supported && topics.length;
     $("lookup").hidden = !supported || !checked;
+    $("lookupFind").textContent = groupedSearch ? "Find across topics" : "Find";
+    $("lookupValue").placeholder = groupedSearch
+      ? "Exact identifier"
+      : "Exact identifier on this topic";
     if ((!supported || !checked) && filter) {
       lookup("correlation_id", "");
       notify("Exact lookup is unavailable. Showing the unfiltered queue.");
@@ -882,15 +931,37 @@
     }
     const picker = $("topic");
     const counts = new Map();
+    const active = groupedSearch ? filter : undefined;
     if (data.dlq_summary) {
-      const summary = await read("/api/dlq/summary", signal, token);
+      const suffix = active
+        ? "?" + new URLSearchParams({ [active.key]: active.value })
+        : "";
+      const summary = await read("/api/dlq/summary" + suffix, signal, token);
       if (signal.aborted) return;
+      if (
+        active
+          ? summary.filter?.[active.key] !== active.value ||
+            Object.keys(summary.filter).length !== 1
+          : summary.filter !== undefined
+      )
+        throw Error("filter");
+      let total = 0;
       for (const row of summary.items) {
-        if (!Number.isSafeInteger(row.count) || row.count < 0)
+        if (
+          counts.has(row.topic) ||
+          !Number.isSafeInteger(row.count) ||
+          row.count < 0
+        )
           throw Error("count");
+        total += row.count;
         counts.set(row.topic, row.count);
       }
-      if (counts.size !== topics.length || !topics.every((t) => counts.has(t)))
+      if (
+        !Number.isSafeInteger(total) ||
+        total !== summary.total ||
+        counts.size !== topics.length ||
+        !topics.every((t) => counts.has(t))
+      )
         throw Error("queues");
     }
     if (
@@ -917,14 +988,19 @@
           "The source topic is no longer available. Check the selected queue.",
         );
       pendingTopic = undefined;
+    } else if (active && chooseMatch && !counts.get(picker.value)) {
+      // Only a new search may change the selected queue. Polling, changing
+      // topics and replaying the last match must preserve that selection.
+      picker.value = topics.find((t) => counts.get(t) > 0) || picker.value;
     }
+    chooseMatch = false;
     for (const opt of picker.options) {
       const label = counts.size
         ? opt.value + " · " + count(counts.get(opt.value))
         : opt.value;
       if (opt.text !== label) opt.text = label;
     }
-    if (counts.size) showSummary(counts);
+    if (counts.size) showSummary(counts, active);
     else clearSummary();
     const page = await read(
       "/api/dlq?" +
@@ -945,6 +1021,8 @@
     showQueue(page, data.can_replay, checked);
   }
   $("topic").onchange = () => {
+    chooseMatch = false;
+    pendingTopic = undefined;
     offset = 0;
     resetQueue();
     refresh(true);

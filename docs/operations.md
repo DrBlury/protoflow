@@ -53,7 +53,7 @@ Pass `protoflow.ContextWithCorrelationID(ctx, requestID)` to the first service p
 
 External producers that bypass the service should set `correlation_id` in the message metadata. The standard middleware can generate an ID on receipt for older messages without one, but that ID is local to the attempt. Existing queue rows retain their original metadata.
 
-`GET /api/events?correlation_id=req-57&limit=100` returns newest completions first. Both parameters are optional. The limit accepts 1–512 entries. The response includes `capacity`, `dlq_supported`, `dlq_summary`, `dlq_review`, `dlq_topics`, `can_replay` and an `items` array. Only a replay credential on a supported transport returns `can_replay: true`.
+`GET /api/events?correlation_id=req-57&limit=100` returns newest completions first. Both parameters are optional. The limit accepts 1–512 entries. The response includes `capacity`, `dlq_supported`, `dlq_summary`, `dlq_review`, `dlq_search`, `dlq_topics`, `can_replay` and an `items` array. Only a replay credential on a supported transport returns `can_replay: true`.
 
 | Field | Meaning |
 | --- | --- |
@@ -108,13 +108,34 @@ These identity guarantees apply to `ReplayDeadLetter` and the protected HTTP rou
 
 ### Find one delivery
 
-A request ID can appear on several topics. Start with **Correlation ID** and paste the value returned by your API. Search the selected queue, then choose another topic to keep the same filter. Use **Message ID** to isolate one branch or **Queue ID** for one numbered entry. **Clear** resets the filter. From a failed row in **Live flow**, **Find in dead letters** opens the registered queue and searches for its message ID. A failure can still be retrying or already resolved.
+An HTTP request can create several messages. When all you have is the request ID, select **Correlation ID**, paste the ID and choose **Find across topics**. One read checks every input registered on the shared SQLite or PostgreSQL transport. This also works after a restart if the service reconnects to the same queue database. A new search keeps the current topic if it matches, otherwise it opens the first matching queue. Select another topic to inspect its deliveries without changing the filter.
 
-[![Searching a queue by correlation ID with a read-only token](../assets/queue-lookup.png)](../assets/queue-lookup.png)
+Use **Message ID** to isolate one branch or **Queue ID** for one numbered entry. **Clear** restores the full counts. From a request timeline in **Live flow**, use **Check all queues**. From a single failed event, **Find in dead letters** opens that topic and searches for its message ID. A failed handler may still be retrying or the delivery may already have moved.
 
-Select **Export page** to save just the current page. The JSON contains `captured_at`, `topic`, `filter`, `offset`, `limit`, the matching `total` and `items`. Filtering happens before counting and paging. The queue summary above it always shows all pending deliveries in the registered topics. Share exports only with people allowed to see the identifiers.
+A result of **No matching deliveries** only applies to the submitted identifier on the registered queues. Clear the search to check for other pending work.
+
+[![Searching four registered queues by correlation ID with a read-only token](../assets/queue-lookup.png)](../assets/queue-lookup.png)
+
+Select **Export page** to save just the current page. The JSON contains `captured_at`, `topic`, `filter`, `offset`, `limit`, the matching `total` and `items`. Filtering happens before counting and paging. The summary above it counts matches across inputs when **Find across topics** is available. The list and export cover one selected topic. Share exports only with people allowed to see the identifiers.
 
 For other clients, `dlq_review: true` in `GET /api/events` indicates support for exact lookup and conditional replay. Pass **one** of `id`, `message_id` and `correlation_id` to `GET /api/dlq` alongside `topic`. For example, `GET /api/dlq?topic=labels.print&correlation_id=parcel-1001&limit=20`. Matching is literal and case-sensitive. Use the complete visible ID, URL-encoded. Keep queue IDs as decimal strings, including in JavaScript. An unfiltered page works with older services. A custom subscriber can implement [`transport.DLQReview`](../transport/review.go) to support exact lookup and conditional replay.
+
+When `GET /api/events` reports `dlq_search: true`, find the relevant topics before requesting rows. The example uses the read token on a local listener. Use its configured port and one complete identifier.
+
+```sh
+curl --fail --silent --show-error --get \
+  -H "Authorization: Bearer $PROTOFLOW_OPERATIONS_READ_TOKEN" \
+  --data-urlencode "correlation_id=parcel-1001" \
+  http://127.0.0.1:8081/api/dlq/summary
+```
+
+`GET /api/dlq/summary` accepts the same single filter as a queue page. It returns counts including zeros and echoes the validated filter. An example with two registered inputs follows.
+
+```json
+{"filter":{"correlation_id":"parcel-1001"},"items":[{"topic":"labels.print","count":1},{"topic":"shipments.audit","count":0}],"total":1}
+```
+
+Check the returned filter before treating counts as matches. Fetch each desired `/api/dlq` page using the **same filter** plus its topic. Each page has a separate read time. Other operators can move deliveries between queries. An unfiltered summary retains its earlier shape. On older services without grouped lookup, search one registered topic at a time when `dlq_review` is available. Custom transports can implement [`transport.DLQSearch`](../transport/review.go) to support the grouped lookup. The search grants no replay rights.
 
 ### Confirm the reviewed delivery
 
