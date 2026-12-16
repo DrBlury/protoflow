@@ -3,12 +3,50 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ThreeDotsLabs/watermill"
 	"github.com/ThreeDotsLabs/watermill/message"
 	"github.com/stretchr/testify/require"
+
+	"github.com/drblury/protoflow/transport/internal/lease"
 )
+
+func TestExpiredWorkerCannotSettleReclaimedMessage(t *testing.T) {
+	ctx := t.Context()
+	cfg := Config{FilePath: filepath.Join(t.TempDir(), "jobs.db")}
+	a, err := New(cfg, watermill.NopLogger{})
+	require.NoError(t, err)
+	defer a.Close()
+	b, err := New(cfg, watermill.NopLogger{})
+	require.NoError(t, err)
+	defer b.Close()
+	require.NoError(t, a.Publish("jobs", message.NewMessage("one", []byte("job"))))
+	first, _, err := a.fetchAndLockMessage(ctx, "jobs")
+	require.NoError(t, err)
+	// Simulate the worker being paused past expiry. Retain its old handle.
+	_, err = a.db.ExecContext(ctx, "UPDATE messages SET locked_until = ? WHERE id = ?", time.Now().UTC().Add(-time.Minute), first.ID)
+	require.NoError(t, err)
+	second, _, err := b.fetchAndLockMessage(ctx, "jobs")
+	require.NoError(t, err)
+	require.Equal(t, first.ID, second.ID)
+	require.NotEqual(t, first.Until, second.Until)
+	_, err = a.renew(ctx, first)
+	require.ErrorIs(t, err, sql.ErrNoRows)
+	for _, outcome := range []lease.Result{lease.Release, lease.Ack, lease.Nack} {
+		require.ErrorIs(t, a.finish(ctx, first, outcome), sql.ErrNoRows)
+	}
+	a.config.MaxRetries = 1
+	require.ErrorIs(t, a.finish(ctx, first, lease.Nack), sql.ErrNoRows)
+	second.Until, err = b.renew(ctx, second)
+	require.NoError(t, err)
+	require.NoError(t, b.finish(ctx, second, lease.Ack))
+	count, err := b.GetDLQCount("jobs")
+	require.NoError(t, err)
+	require.Zero(t, count)
+}
 
 func TestFailedNackLeavesExactlyOneSource(t *testing.T) {
 	for name, trigger := range map[string]string{
@@ -22,11 +60,11 @@ func TestFailedNackLeavesExactlyOneSource(t *testing.T) {
 			require.NoError(t, err)
 			defer tr.Close()
 			require.NoError(t, tr.Publish("orders", message.NewMessage("original", []byte("one"))))
-			var id int64
-			require.NoError(t, tr.db.QueryRow("SELECT id FROM messages").Scan(&id))
+			claim, _, err := tr.fetchAndLockMessage(t.Context(), "orders")
+			require.NoError(t, err)
 			_, err = tr.db.Exec(trigger)
 			require.NoError(t, err)
-			tr.nackMessage(id, "orders")
+			require.Error(t, tr.finish(t.Context(), claim, lease.Nack))
 			pending, err := tr.GetPendingCount("orders")
 			require.NoError(t, err)
 			require.EqualValues(t, 1, pending)
@@ -35,7 +73,7 @@ func TestFailedNackLeavesExactlyOneSource(t *testing.T) {
 			require.Zero(t, count)
 			_, err = tr.db.Exec("DROP TRIGGER broken")
 			require.NoError(t, err)
-			tr.nackMessage(id, "orders")
+			require.NoError(t, tr.finish(t.Context(), claim, lease.Nack))
 			count, err = tr.GetDLQCount("orders")
 			require.NoError(t, err)
 			require.EqualValues(t, 1, count)
@@ -96,4 +134,35 @@ func TestScopedReplayRollsBackOnFailure(t *testing.T) {
 	require.Equal(t, []byte{1, 2}, payload)
 	require.JSONEq(t, `{"pf_correlation_id":"request","private":"hidden"}`, metadata)
 	require.Zero(t, attempts)
+}
+
+func TestScopedQueueCountsAndMissingLegacyReplay(t *testing.T) {
+	tr := newTestTransport(t)
+	defer tr.Close()
+	ctx := t.Context()
+	insert := func(topic, id string) int64 {
+		res, err := tr.db.ExecContext(ctx, `INSERT INTO dead_letter_queue(uuid, original_topic,payload,metadata,retry_count)
+			VALUES (?, ?, 'private', '{}', 0)`, id, topic)
+		require.NoError(t, err)
+		n, err := res.LastInsertId()
+		require.NoError(t, err)
+		return n
+	}
+	const quoted = "shop, floor's orders"
+	id := insert(quoted, "one")
+	insert(quoted, "two")
+	insert("private.jobs", "private")
+	for _, topics := range [][]string{nil, {}, {"jobs"}, {"shop", "floor's orders"}} {
+		counts, err := tr.DeadLetterCounts(ctx, topics)
+		require.NoError(t, err)
+		require.Empty(t, counts)
+	}
+	counts, err := tr.DeadLetterCounts(ctx, []string{quoted, quoted})
+	require.NoError(t, err)
+	require.Equal(t, map[string]int64{quoted: 2}, counts)
+	require.NoError(t, tr.ReplayDLQMessage(id))
+	require.ErrorIs(t, tr.ReplayDLQMessage(id), sql.ErrNoRows)
+	counts, err = tr.DeadLetterCounts(ctx, []string{quoted})
+	require.NoError(t, err)
+	require.Equal(t, map[string]int64{quoted: 1}, counts)
 }

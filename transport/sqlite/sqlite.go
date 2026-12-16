@@ -14,6 +14,7 @@ import (
 	_ "github.com/mattn/go-sqlite3" // SQLite driver
 
 	"github.com/drblury/protoflow/transport"
+	"github.com/drblury/protoflow/transport/internal/lease"
 )
 
 // TransportName is the name used to register this transport.
@@ -255,149 +256,67 @@ func (t *Transport) pollMessages(ctx context.Context, topic string, msgChan chan
 	}
 }
 
-type fetchedMessage struct {
-	id       int64
-	uuid     string
-	payload  []byte
-	metadata string
-}
+const lockTimeout = 30 * time.Second
 
-func (t *Transport) fetchAndLockMessage(ctx context.Context, topic string) (*fetchedMessage, bool) {
-	tx, err := t.db.BeginTx(ctx, nil)
-	if err != nil {
-		if t.logger != nil {
-			t.logger.Error("failed to begin transaction", err, nil)
-		}
-		return nil, false
-	}
-	defer func() {
-		if err := tx.Rollback(); err != nil && err != sql.ErrTxDone {
-			if t.logger != nil {
-				t.logger.Error("failed to rollback transaction", err, nil)
-			}
-		}
-	}()
-
+func (t *Transport) fetchAndLockMessage(ctx context.Context, topic string) (lease.Claim, *message.Message, error) {
 	now := time.Now().UTC()
-	lockUntil := now.Add(30 * time.Second)
-
-	row := tx.QueryRowContext(ctx, `
-		SELECT id, uuid, payload, metadata
-		FROM messages
-		WHERE topic = ?
-		AND status = 'pending'
-		AND available_at <= ?
-		AND (locked_until IS NULL OR locked_until < ?)
-		ORDER BY available_at ASC
-		LIMIT 1
-	`, topic, now, now)
-
-	var fm fetchedMessage
-	if err := row.Scan(&fm.id, &fm.uuid, &fm.payload, &fm.metadata); err != nil {
-		if err != sql.ErrNoRows && t.logger != nil {
-			t.logger.Error("failed to scan message", err, nil)
-		}
-		return nil, false
+	claim := lease.Claim{Until: now.Add(lockTimeout)}
+	// Choose and claim in one statement. Competing connections cannot
+	// observe an unlocked row between selection and the update.
+	const query = `UPDATE messages SET locked_until = ? WHERE id = (
+		SELECT id FROM messages WHERE topic = ? AND status = 'pending'
+		AND available_at <= ? AND (locked_until IS NULL OR locked_until < ?)
+		ORDER BY available_at, id LIMIT 1
+	) RETURNING id, uuid, payload, coalesce(metadata,'{}'), coalesce(retry_count,0)`
+	var uuid, metadata string
+	var payload []byte
+	err := t.db.QueryRowContext(ctx, query, claim.Until, topic, now, now).
+		Scan(&claim.ID, &uuid, &payload, &metadata, &claim.RetryCount)
+	if err != nil {
+		return claim, nil, err
 	}
-
-	if _, err = tx.ExecContext(ctx, `UPDATE messages SET locked_until = ? WHERE id = ?`, lockUntil, fm.id); err != nil {
-		if t.logger != nil {
-			t.logger.Error("failed to lock message", err, nil)
-		}
-		return nil, false
-	}
-
-	if err := tx.Commit(); err != nil {
-		if t.logger != nil {
-			t.logger.Error("failed to commit lock", err, nil)
-		}
-		return nil, false
-	}
-
-	return &fm, true
-}
-
-func (t *Transport) handleMessageResult(ctx context.Context, id int64, topic string, msg *message.Message) {
-	select {
-	case <-msg.Acked():
-		t.ackMessage(id)
-	case <-msg.Nacked():
-		t.nackMessage(id, topic)
-	case <-ctx.Done():
-		t.unlockMessage(id)
-	case <-t.closedChan:
-		t.unlockMessage(id)
-	}
-}
-
-func (t *Transport) processAvailableMessages(ctx context.Context, topic string, msgChan chan *message.Message) {
-	fm, found := t.fetchAndLockMessage(ctx, topic)
-	if !found {
-		return
-	}
-
-	metadata := make(message.Metadata)
-	if fm.metadata != "" {
-		if err := json.Unmarshal([]byte(fm.metadata), &metadata); err != nil && t.logger != nil {
+	msg := message.NewMessage(uuid, payload)
+	if metadata != "" {
+		if err := json.Unmarshal([]byte(metadata), &msg.Metadata); err != nil && t.logger != nil {
 			t.logger.Error("failed to unmarshal metadata", err, nil)
 		}
 	}
+	return claim, msg, nil
+}
 
-	msg := message.NewMessage(fm.uuid, fm.payload)
-	msg.SetContext(ctx)
-	msg.Metadata = metadata
-
-	select {
-	case msgChan <- msg:
-		t.handleMessageResult(ctx, fm.id, topic, msg)
-	case <-ctx.Done():
-		t.unlockMessage(fm.id)
-	case <-t.closedChan:
-		t.unlockMessage(fm.id)
+func (t *Transport) processAvailableMessages(ctx context.Context, topic string, msgChan chan *message.Message) {
+	claim, msg, err := t.fetchAndLockMessage(ctx, topic)
+	if err == nil {
+		err = claim.Deliver(ctx, t.closedChan, msgChan, msg, lockTimeout, t.renew, t.finish)
+	}
+	if err != nil && err != sql.ErrNoRows && ctx.Err() == nil && t.logger != nil {
+		t.logger.Error("SQLite delivery failed", err, nil)
 	}
 }
 
-func (t *Transport) ackMessage(id int64) {
-	_, err := t.db.Exec(`DELETE FROM messages WHERE id = ?`, id)
-	if err != nil && t.logger != nil {
-		t.logger.Error("failed to ack message", err, nil)
-	}
+func (t *Transport) renew(ctx context.Context, claim lease.Claim) (time.Time, error) {
+	until := time.Now().UTC().Add(lockTimeout)
+	err := oneRow(t.db.ExecContext(ctx, `UPDATE messages SET locked_until = ?
+		WHERE id = ? AND locked_until = ?`, until, claim.ID, claim.Until))
+	return until, err
 }
 
-func (t *Transport) nackMessage(id int64, topic string) {
-	var retryCount int
-	err := t.db.QueryRow(`SELECT retry_count FROM messages WHERE id = ?`, id).Scan(&retryCount)
-	if err != nil {
-		if t.logger != nil {
-			t.logger.Error("failed to get retry count", err, nil)
+func (t *Transport) finish(ctx context.Context, claim lease.Claim, result lease.Result) error {
+	switch result {
+	case lease.Ack:
+		return oneRow(t.db.ExecContext(ctx, `DELETE FROM messages WHERE id = ? AND locked_until = ?`,
+			claim.ID, claim.Until))
+	case lease.Nack:
+		if claim.RetryCount >= t.config.MaxRetries {
+			return t.moveToDLQ(ctx, claim)
 		}
-		return
-	}
-
-	if retryCount >= t.config.MaxRetries {
-		if err := t.moveToDLQ(id, topic); err != nil && t.logger != nil {
-			t.logger.Error("failed to move message to DLQ", err, nil)
-		}
-	} else {
-		backoffSeconds := 1 * (retryCount + 1)
-		availableAt := time.Now().UTC().Add(time.Duration(backoffSeconds) * time.Second)
-		_, err = t.db.Exec(`
-			UPDATE messages
-			SET retry_count = retry_count + 1,
-			    locked_until = NULL,
-			    available_at = ?
-			WHERE id = ?
-		`, availableAt, id)
-		if err != nil && t.logger != nil {
-			t.logger.Error("failed to nack message", err, nil)
-		}
-	}
-}
-
-func (t *Transport) unlockMessage(id int64) {
-	_, err := t.db.Exec(`UPDATE messages SET locked_until = NULL WHERE id = ?`, id)
-	if err != nil && t.logger != nil {
-		t.logger.Error("failed to unlock message", err, nil)
+		availableAt := time.Now().UTC().Add(time.Duration(claim.RetryCount+1) * time.Second)
+		return oneRow(t.db.ExecContext(ctx, `UPDATE messages
+			SET retry_count = retry_count + 1, locked_until = NULL, available_at = ?
+			WHERE id = ? AND locked_until = ?`, availableAt, claim.ID, claim.Until))
+	default:
+		return oneRow(t.db.ExecContext(ctx, `UPDATE messages SET locked_until = NULL
+			WHERE id = ? AND locked_until = ?`, claim.ID, claim.Until))
 	}
 }
 
@@ -465,17 +384,14 @@ func (t *Transport) ReplayDLQMessage(dlqID int64) error {
 		}
 	}()
 
-	_, err = tx.Exec(`
+	if err = oneRow(tx.Exec(`
 		INSERT INTO messages (uuid, topic, payload, metadata, retry_count)
 		SELECT uuid || '-replay-' || ?, original_topic, payload, metadata, 0
 		FROM dead_letter_queue WHERE id = ?
-	`, time.Now().UnixNano(), dlqID)
-	if err != nil {
+	`, time.Now().UnixNano(), dlqID)); err != nil {
 		return err
 	}
-
-	_, err = tx.Exec(`DELETE FROM dead_letter_queue WHERE id = ?`, dlqID)
-	if err != nil {
+	if err = oneRow(tx.Exec(`DELETE FROM dead_letter_queue WHERE id = ?`, dlqID)); err != nil {
 		return err
 	}
 

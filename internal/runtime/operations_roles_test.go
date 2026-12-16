@@ -75,6 +75,13 @@ func TestOperationsTokenRoles(t *testing.T) {
 			require.Contains(t, read.Body.String(), `"can_replay":false`)
 			require.Contains(t, read.Body.String(), `"dlq_supported":true`)
 			require.Equal(t, http.StatusOK, request("GET", "/api/dlq?topic=jobs", readerKey()).Code)
+			require.Equal(t, "queues", request("GET", "/api/handlers", "").Header().Get("X-Protoflow-Operations"))
+			require.Contains(t, read.Body.String(), `"dlq_summary":true`)
+			summary := "/api/dlq/summary"
+			require.Equal(t, http.StatusUnauthorized, request("GET", summary, "").Code)
+			require.Equal(t, http.StatusMethodNotAllowed, request("POST", summary, readerKey()).Code)
+			require.Equal(t, http.StatusBadRequest, request("GET", summary+"?all=true", readerKey()).Code)
+			require.JSONEq(t, `{"items":[{"topic":"jobs","count":0}],"total":0}`, request("GET", summary, readerKey()).Body.String())
 			if writer == "" {
 				require.Equal(t, http.StatusUnauthorized, request("GET", "/api/events", operatorKey()).Code)
 			} else {

@@ -43,7 +43,7 @@ func TestOperationsOptInAndDashboard(t *testing.T) {
 	web := s.httpServers[8081]
 	require.Equal(t, 204, operatorRequest(web, "GET", "/").Code)
 	require.Equal(t, 200, operatorRequest(web, "GET", "/api/handlers").Code)
-	for _, path := range []string{"/api/events", "/api/dlq", "/api/dlq/1/replay", "/extra"} {
+	for _, path := range []string{"/api/events", "/api/dlq", "/api/dlq/summary", "/api/dlq/1/replay", "/extra"} {
 		require.Equal(t, 404, operatorRequest(web, "GET", path).Code)
 	}
 	s.RegisterHTTPHandler(8081, "/custom", dashboard)
@@ -100,8 +100,9 @@ func TestOperationsAuthorizationAndInput(t *testing.T) {
 	defer s.Stop()
 	s.StartWebUIServer()
 	web := s.httpServers[8081]
+	require.Equal(t, "flow", operatorRequest(web, "GET", "/api/handlers").Header().Get("X-Protoflow-Operations"))
 	auth := "Bearer " + operatorKey()
-	for _, path := range []string{"/api/events", "/api/dlq", "/api/dlq/1/replay"} {
+	for _, path := range []string{"/api/events", "/api/dlq", "/api/dlq/summary", "/api/dlq/1/replay"} {
 		for _, values := range [][]string{nil, {"Bearer wrong"}, {auth, auth}, {"Basic " + operatorKey()}} {
 			r := httptest.NewRequest("GET", path+"?token="+operatorKey(), nil)
 			r.Header["Authorization"] = values
@@ -125,6 +126,7 @@ func TestOperationsAuthorizationAndInput(t *testing.T) {
 		{"GET", "/api/events?limit=%zz", "", 400},
 		{"GET", "/api/events?private=1", "", 400},
 		{"GET", "/api/dlq?topic=jobs", "", 501},
+		{"GET", "/api/dlq/summary", "", 501},
 		{"GET", "/api/dlq?limit=101", "", 400},
 		{"GET", "/api/dlq?offset=-1", "", 400},
 		{"POST", "/api/dlq/1/replay?topic=jobs", "", 501},

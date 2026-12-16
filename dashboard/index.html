@@ -84,7 +84,13 @@
     <section id="ops" hidden>
       <div class="intro"><div><h1 id="opTitle">Live flow</h1><p id="opHint"></p></div>
         <div class="flex role"><span hidden class="tag" id="access"></span><button id="lock" hidden>Lock console</button></div></div>
-      <div id="gate" class="box gate">
+      <div id="inactive" class="box gate" hidden>
+        <div class="sigil"><svg><use href="#activity"/></svg></div>
+        <div><h2 id="inactive-title"></h2><p id="inactive-note"></p>
+          <a class="quiet" href="#overview">View handler activity →</a>
+        </div>
+      </div>
+      <div id="gate" class="box gate" hidden>
         <div class="sigil"><svg><use href="#unlock"/></svg></div>
         <div><h2>Operator access</h2>
           <p>Use the operations token for this service. It stays in this tab until you lock the console or reload.</p>
@@ -92,7 +98,7 @@
             <label for="token">Operations token</label>
             <div class="flex"><input type="password" id="token" autocomplete="off" required maxlength="256" placeholder="Enter token"><button class="primary" type="submit">Unlock</button></div>
           </form>
-          <p class="note" id="gateNote">For a generated service, check the private .env file for PROTOFLOW_OPERATIONS_TOKEN.</p>
+          <p class="note" id="gateNote">For a generated service, use PROTOFLOW_OPERATIONS_READ_TOKEN to inspect or PROTOFLOW_OPERATIONS_TOKEN to replay. Check the private .env file.</p>
         </div>
       </div>
       <div id="stream" hidden>
@@ -114,6 +120,10 @@
       <div id="dead-letters" hidden>
         <p id="unsupported" class="box empty" hidden>Dead-letter review requires a supported SQLite or PostgreSQL message transport. Application database settings alone do not enable replay.</p>
         <div id="review">
+          <div class="box queue-summary" id="queue-summary" hidden>
+            <div class="flex"><h2 id="queue-total"></h2><span class="note" id="queue-scope"></span></div>
+            <div id="backlogs" role="group" aria-label="Topics with waiting messages"></div>
+          </div>
           <div class="flex filters"><label for="topic">Source topic</label><select id="topic"></select><button id="refresh">Refresh queue</button></div>
           <div class="box"><div class="flex stripe"><b id="queueTitle">Waiting for review</b><span id="queueCount"></span></div><div id="queue"></div></div>
           <div class="flex pager"><span id="pageRange"></span><button id="prev">Previous</button><button id="next">Next</button></div>

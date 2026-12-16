@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" role="img" width="512" height="512" viewBox="0 0 512 512">
+<title>Protoflow motion mark</title><desc>A short looping variation on the Protoflow symbol.</desc>
+<style>@media (prefers-reduced-motion: no-preference){@keyframes fold{0%,16%,70%,100%{transform:translate(0,0)}42%{transform:translate(7px,-15px)}}.fold{animation:fold 4.2s cubic-bezier(.5,0,.4,1) infinite}.fold:nth-child(3),.fold:nth-child(4){animation-delay:.11s}.fold:nth-child(5){animation-delay:.24s}}</style><g transform="translate(9 97.21) scale(2.714286)"><path class="fold" fill="#ff7417" d="M0 117 53 21 152 0Z"/><path class="fold" fill="#ffac46" d="M0 117 53 21 81 39Z"/><path class="fold" fill="#20deed" d="M26 117 99 55 182 47Z"/><path class="fold" fill="#099cbe" d="M26 117 99 55 114 68Z"/><path class="fold" fill="#ff7715" d="M47 117 107 90 149 117Z"/></g>
+</svg>

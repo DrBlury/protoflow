@@ -3,9 +3,11 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 
 	"github.com/drblury/protoflow/transport"
 	"github.com/drblury/protoflow/transport/internal/dlq"
+	"github.com/drblury/protoflow/transport/internal/lease"
 )
 
 // Keep one extra character so the HTTP boundary can reject long identifiers
@@ -71,19 +73,34 @@ func oneRow(result sql.Result, err error) error {
 
 // Move the exhausted delivery and remove the source in one transaction. A
 // failed insert or delete must leave the original available after its lease.
-func (t *Transport) moveToDLQ(id int64, topic string) error {
-	tx, err := t.db.Begin()
+func (t *Transport) moveToDLQ(ctx context.Context, claim lease.Claim) error {
+	tx, err := t.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := oneRow(tx.Exec(`INSERT INTO dead_letter_queue (uuid, original_topic, payload, metadata, error_message, retry_count)
+	if err := oneRow(tx.ExecContext(ctx, `INSERT INTO dead_letter_queue (uuid, original_topic, payload, metadata, error_message, retry_count)
 		SELECT uuid, topic, payload, metadata, 'max retries exceeded', retry_count
-		FROM messages WHERE id = ? AND topic = ?`, id, topic)); err != nil {
+		FROM messages WHERE id = ? AND locked_until = ?`, claim.ID, claim.Until)); err != nil {
 		return err
 	}
-	if err := oneRow(tx.Exec(`DELETE FROM messages WHERE id = ? AND topic = ?`, id, topic)); err != nil {
+	if err := oneRow(tx.ExecContext(ctx, `DELETE FROM messages WHERE id = ? AND locked_until = ?`, claim.ID, claim.Until)); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// DeadLetterCounts counts only selected input queues in one read.
+func (t *Transport) DeadLetterCounts(ctx context.Context, topics []string) (map[string]int64, error) {
+	if len(topics) == 0 {
+		return map[string]int64{}, nil
+	}
+	values, err := json.Marshal(topics)
+	if err != nil {
+		return nil, err
+	}
+	const q = `SELECT original_topic, COUNT(*) FROM dead_letter_queue
+		WHERE original_topic IN (SELECT value FROM json_each(?))
+		GROUP BY original_topic`
+	return dlq.Counts(ctx, t.db, q, string(values))
 }

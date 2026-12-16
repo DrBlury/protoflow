@@ -53,3 +53,14 @@ func (t *Transport) ReplayDeadLetter(ctx context.Context, topic string, id int64
 	}
 	return entry, tx.Commit()
 }
+
+// DeadLetterCounts counts only selected input queues in one read.
+func (t *Transport) DeadLetterCounts(ctx context.Context, topics []string) (map[string]int64, error) {
+	if len(topics) == 0 {
+		return map[string]int64{}, nil
+	}
+	// #nosec G201 -- The schema is validated when the transport is created.
+	q := fmt.Sprintf(`SELECT original_topic, COUNT(*) FROM %s.dead_letter_queue
+		WHERE original_topic = ANY($1) GROUP BY original_topic`, t.config.SchemaName)
+	return dlq.Counts(ctx, t.db, q, pq.Array(topics))
+}

@@ -1,0 +1,11 @@
+{
+  "name": "Protoflow",
+  "colors": {
+    "ink": "#072A3D",
+    "paper": "#F2FBFB",
+    "night": "#021D2D",
+    "highlight": "#FFF0CF",
+    "accent": "#FF8629",
+    "secondary": "#34E3EA"
+  }
+}

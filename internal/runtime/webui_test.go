@@ -46,6 +46,9 @@ func TestHandleGetHandlersReturnsJSON(t *testing.T) {
 		t.Fatalf("expected Access-Control-Allow-Origin header to be '*', got %s", got)
 	}
 
+	if got := rec.Header().Get("X-Protoflow-Operations"); got != "off" {
+		t.Fatalf("unexpected operations mode %q", got)
+	}
 	var payload []HandlerInfo
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("unexpected error decoding response: %v", err)

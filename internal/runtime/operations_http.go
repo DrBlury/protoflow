@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -20,6 +21,7 @@ func (s *Service) registerOperations(port int) {
 	ops := s.operations
 	s.RegisterHTTPHandler(port, "/api/events", ops.protect(http.MethodGet, s.serveEvents))
 	s.RegisterHTTPHandler(port, "/api/dlq", ops.protect(http.MethodGet, s.serveDeadLetters))
+	s.RegisterHTTPHandler(port, "/api/dlq/summary", ops.protect(http.MethodGet, s.serveDLQSummary))
 	s.RegisterHTTPHandler(port, "/api/dlq/{id}/replay", ops.protect(http.MethodPost, s.serveReplay))
 }
 
@@ -121,8 +123,10 @@ func (s *Service) serveEvents(w http.ResponseWriter, r *http.Request, canReplay 
 		operationError(w, http.StatusBadRequest)
 		return
 	}
+	_, summary := s.operations.dlq.(transport.DLQCounter)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"items": s.operations.recent(limit, correlation), "capacity": traceCapacity,
+		"dlq_summary": summary,
+		"items":       s.operations.recent(limit, correlation), "capacity": traceCapacity,
 		"dlq_supported": s.operations.dlq != nil, "dlq_topics": s.dlqTopics(),
 		"can_replay": canReplay && s.operations.dlq != nil,
 	})
@@ -139,6 +143,42 @@ func (s *Service) dlqTopicStatus(topic string) int {
 	default:
 		return http.StatusOK
 	}
+}
+
+// Both roles may see queue sizes. Project the result back onto the
+// subscription set, even when a custom transport returns additional rows.
+func (s *Service) serveDLQSummary(w http.ResponseWriter, r *http.Request, _ bool) {
+	if _, ok := operationQuery(r); !ok {
+		operationError(w, http.StatusBadRequest)
+		return
+	}
+	counter, ok := s.operations.dlq.(transport.DLQCounter)
+	if !ok {
+		operationError(w, http.StatusNotImplemented)
+		return
+	}
+	topics := s.dlqTopics()
+	counts, err := counter.DeadLetterCounts(r.Context(), slices.Clone(topics))
+	if err != nil {
+		operationError(w, http.StatusServiceUnavailable)
+		return
+	}
+	type queue struct {
+		Topic string `json:"topic"`
+		Count int64  `json:"count"`
+	}
+	items := make([]queue, 0, len(topics))
+	var total int64
+	for _, topic := range topics {
+		n := counts[topic]
+		if n < 0 || n > math.MaxInt64-total {
+			operationError(w, http.StatusServiceUnavailable)
+			return
+		}
+		items = append(items, queue{topic, n})
+		total += n
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "total": total})
 }
 
 func (s *Service) serveDeadLetters(w http.ResponseWriter, r *http.Request, _ bool) {

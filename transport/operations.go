@@ -27,3 +27,10 @@ type DLQOperations interface {
 	ListDeadLetters(ctx context.Context, topic string, limit, offset int) (items []DeadLetter, total int64, err error)
 	ReplayDeadLetter(ctx context.Context, topic string, id int64) (DeadLetter, error)
 }
+
+// DLQCounter is an optional companion to DLQOperations. It returns counts
+// for the supplied set of input topics in one snapshot. Missing keys mean
+// zero. Callers must never infer a topic from an unrelated database row.
+type DLQCounter interface {
+	DeadLetterCounts(ctx context.Context, topics []string) (map[string]int64, error)
+}

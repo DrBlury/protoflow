@@ -39,12 +39,17 @@ func TestOperationsNativeDLQ(t *testing.T) {
 					t.Skip("use scripts/test-brokers.sh for disposable PostgreSQL")
 				}
 			}
-			checkNativeDLQ(t, cfg)
+			for _, test := range []struct{ name, supplied string }{{"supplied", "req-57"}, {"generated", ""}} {
+				t.Run(test.name, func(t *testing.T) {
+					instance := *cfg
+					checkNativeDLQ(t, &instance, test.supplied)
+				})
+			}
 		})
 	}
 }
 
-func checkNativeDLQ(t *testing.T, cfg *configpkg.Config) {
+func checkNativeDLQ(t *testing.T, cfg *configpkg.Config, supplied string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -94,7 +99,12 @@ func checkNativeDLQ(t *testing.T, cfg *configpkg.Config) {
 	require.Equal(t, 400, operatorRequest(web, "GET", "/api/dlq").Code)
 	original := message.NewMessage(ids.CreateULID(), []byte("private payload"))
 	original.Metadata.Set("credential", "private metadata")
-	require.NoError(t, s.Publish(ContextWithCorrelationID(ctx, "req-57"), topic, original))
+	require.NoError(t, s.Publish(ContextWithCorrelationID(ctx, supplied), topic, original))
+	correlation := messageCorrelation(original)
+	require.NotEmpty(t, correlation)
+	if supplied != "" {
+		require.Equal(t, supplied, correlation)
+	}
 	var page struct {
 		Items []transport.DeadLetter `json:"items"`
 		Topic string                 `json:"topic"`
@@ -106,10 +116,17 @@ func checkNativeDLQ(t *testing.T, cfg *configpkg.Config) {
 	}, 18*time.Second, 70*time.Millisecond)
 	require.Equal(t, topic, page.Topic)
 	require.EqualValues(t, 1, page.Total)
+	checkCounts := func(n int) {
+		t.Helper()
+		w := operatorRequest(web, "GET", "/api/dlq/summary")
+		require.Equal(t, http.StatusOK, w.Code)
+		require.JSONEq(t, fmt.Sprintf(`{"items":[{"topic":%q,"count":%d},{"topic":%q,"count":0}],"total":%d}`, topic, n, topic+".other", n), w.Body.String())
+	}
+	checkCounts(1)
 	entry := page.Items[0]
 	require.Positive(t, entry.ID)
 	require.Equal(t, original.UUID, entry.MessageID)
-	require.Equal(t, "req-57", entry.CorrelationID)
+	require.Equal(t, correlation, entry.CorrelationID)
 	require.False(t, entry.FailedAt.IsZero())
 	if cfg.PubSubSystem == "postgres" {
 		require.Equal(t, 3, entry.RetryCount)
@@ -132,6 +149,7 @@ func checkNativeDLQ(t *testing.T, cfg *configpkg.Config) {
 	}, 3*time.Second, 20*time.Millisecond)
 	recovered.Store(true)
 	checkReplayRace(t, web, replay, topic, entry.ID)
+	checkCounts(0)
 	var successes int
 	for _, row := range audit.results() {
 		require.Len(t, row, 3)
@@ -148,7 +166,7 @@ func checkNativeDLQ(t *testing.T, cfg *configpkg.Config) {
 		require.Equal(t, original.UUID, delivered.UUID)
 		require.Equal(t, original.Payload, delivered.Payload)
 		require.Equal(t, "private metadata", delivered.Metadata.Get("credential"))
-		require.Equal(t, "req-57", messageCorrelation(delivered))
+		require.Equal(t, correlation, messageCorrelation(delivered))
 	case <-time.After(4 * time.Second):
 		t.Fatal("replayed delivery never reached the handler")
 	}
@@ -156,10 +174,10 @@ func checkNativeDLQ(t *testing.T, cfg *configpkg.Config) {
 	require.Equal(t, 404, operatorRequest(web, "POST", replay).Code)
 	require.Eventually(t, func() bool {
 		counts := map[string]int{}
-		for _, e := range s.operations.recent(traceCapacity, "req-57") {
+		for _, e := range s.operations.recent(traceCapacity, correlation) {
 			counts[e.Kind]++
 		}
-		return counts["failed"] > 0 && counts["replayed"] == 1 && counts["processed"] == 1
+		return counts["published"] == 1 && counts["failed"] > 0 && counts["replayed"] == 1 && counts["processed"] == 1
 	}, time.Second, 10*time.Millisecond)
 	require.NotContains(t, operatorRequest(web, "GET", "/api/events").Body.String(), "private")
 }

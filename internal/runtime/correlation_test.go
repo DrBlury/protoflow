@@ -51,6 +51,37 @@ func TestPublishCorrelationOverrides(t *testing.T) {
 	}
 }
 
+func TestGenerateCorrelationBeforePublishing(t *testing.T) {
+	svc := newTestService(t)
+	pub := &recordingPublisher{}
+	svc.publisher = pub
+	ctx := t.Context()
+	first, second := message.NewMessage("one", nil), message.NewMessage("two", nil)
+	first.Metadata = nil
+	require.NoError(t, svc.Publish(ctx, "jobs", first, second))
+	require.NoError(t, svc.PublishJSON(ctx, "jobs", false, nil))
+	require.NoError(t, svc.PublishProto(ctx, "jobs", wrapperspb.String("A"), nil))
+	event := ce.New("jobs", "urn:test", "value")
+	require.NoError(t, svc.PublishEvent(ctx, event))
+	require.Empty(t, ce.GetCorrelationID(event))
+	require.Len(t, pub.messages, 5)
+	seen := map[string]bool{}
+	for _, m := range pub.messages {
+		id := messageCorrelation(m)
+		require.NotEmpty(t, id)
+		require.Equal(t, id, CorrelationIDFromContext(m.Context()))
+		require.False(t, seen[id])
+		seen[id] = true
+	}
+	cloud := pub.messages[4]
+	require.Equal(t, messageCorrelation(cloud), ce.GetCorrelationID(tryFromWatermillMessage(cloud)))
+	prepared := message.NewMessage("prepared", nil)
+	prepared.SetContext(ContextWithCorrelationID(ctx, "upstream"))
+	require.NoError(t, svc.Publish(ctx, "jobs", prepared))
+	require.Equal(t, "upstream", messageCorrelation(prepared))
+	require.Empty(t, CorrelationIDFromContext(ctx))
+}
+
 func TestRawOutputCorrelationDoesNotCopyOtherHeaders(t *testing.T) {
 	svc := newTestService(t)
 	in := message.NewMessage("input", nil)

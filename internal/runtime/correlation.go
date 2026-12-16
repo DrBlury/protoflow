@@ -55,7 +55,12 @@ func attachPublishContext(ctx context.Context, msg *message.Message) {
 	if ctx == nil {
 		ctx = msg.Context()
 	}
-	id := cmp.Or(messageCorrelation(msg), CorrelationIDFromContext(ctx))
+	id := cmp.Or(messageCorrelation(msg), CorrelationIDFromContext(ctx), CorrelationIDFromContext(msg.Context()))
+	// Choose the ID before tracing and persistence. Middleware may run much
+	// later on a different worker, after a retry or a native SQL replay.
+	if id == "" {
+		id = idspkg.CreateULID()
+	}
 	restoreCorrelation(msg, ctx, id)
 }
 
@@ -87,7 +92,10 @@ func eventWithCorrelation(ctx context.Context, evt ce.Event) ce.Event {
 	ext := ce.GetCorrelationID(evt)
 	header := evt.GetExtensionString(handlerpkg.MetadataKeyCorrelationID)
 	id := cmp.Or(ext, header, CorrelationIDFromContext(ctx))
-	if id != "" && (id != ext || (header != "" && header != id)) {
+	if id == "" {
+		id = idspkg.CreateULID()
+	}
+	if id != ext || (header != "" && header != id) {
 		evt = evt.Clone()
 		ce.SetCorrelationID(&evt, id)
 		if header != "" {

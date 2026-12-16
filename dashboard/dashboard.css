@@ -1087,3 +1087,68 @@ dialog .flex {
     font-size: 13px;
   }
 }
+
+#inactive .quiet {
+  display: inline-block;
+  margin-top: 20px;
+}
+.queue-summary {
+  padding: 21px 22px;
+}
+.queue-summary .flex {
+  flex-wrap: wrap;
+  gap: 5px 16px;
+}
+.queue-summary .note {
+  margin: 0;
+}
+#backlogs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-height: 13rem;
+  overflow-y: auto;
+  padding: 4px;
+  margin: 12px -4px -4px;
+}
+#backlogs:empty {
+  display: none;
+}
+#backlogs button {
+  font: 13px/1.45 var(--mono);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  text-align: left;
+}
+#backlogs button[aria-pressed="true"] {
+  border-color: var(--aqua);
+  background: var(--hint);
+  color: var(--aqua);
+}
+#backlogs .amount {
+  color: var(--error);
+  background: var(--warning);
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-weight: 650;
+}
+#queue-summary:not([hidden]) + .filters {
+  margin-top: 18px;
+}
+@media (max-width: 620px) {
+  #review .filters {
+    align-items: flex-start;
+  }
+  #review #topic {
+    max-width: 100%;
+    width: 100%;
+    flex: 1 1 100%;
+  }
+  #review #refresh {
+    margin: 0;
+  }
+  .queue-summary {
+    padding: 16px;
+  }
+}

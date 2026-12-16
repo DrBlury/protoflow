@@ -49,3 +49,23 @@ func Page(ctx context.Context, db *sql.DB, count, page, topic string, limit, off
 	}
 	return items, total, tx.Commit()
 }
+
+// Counts reads the two-column result of a scoped GROUP BY query. The entire
+// topic set is one bound value, including names with commas or quotes.
+func Counts(ctx context.Context, db *sql.DB, query string, topics any) (map[string]int64, error) {
+	rows, err := db.QueryContext(ctx, query, topics)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[string]int64)
+	for rows.Next() {
+		var topic string
+		var n int64
+		if err := rows.Scan(&topic, &n); err != nil {
+			return nil, err
+		}
+		result[topic] = n
+	}
+	return result, rows.Err()
+}

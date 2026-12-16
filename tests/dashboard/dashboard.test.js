@@ -90,7 +90,9 @@ async function visit(t, browser, binary, name, width, scheme) {
   const p = await ctx.newPage();
   t.after(() => ctx.close());
   const errors = [];
-  let replays = 0;
+  let replays = 0,
+    hint = "",
+    protectedReads = 0;
   p.on("pageerror", (err) => errors.push(err.name));
   p.on("console", (msg) => {
     if (
@@ -110,6 +112,13 @@ async function visit(t, browser, binary, name, width, scheme) {
       errors.push("unsafe request");
       return route.abort();
     }
+    if (hint && u.pathname === "/api/handlers")
+      return route.fulfill({
+        json: [],
+        headers: { "X-Protoflow-Operations": hint },
+      });
+    if (u.pathname.startsWith("/api/") && u.pathname !== "/api/handlers")
+      protectedReads++;
     if (req.method() === "POST" && u.pathname.endsWith("/replay")) replays++;
     return route.continue();
   });
@@ -144,7 +153,15 @@ async function visit(t, browser, binary, name, width, scheme) {
   await get("error").filter({ hasText: "denied" }).waitFor();
   assert.equal(await get("token").inputValue(), "");
   await unlock(reader);
-  await get("topic").selectOption("labels.print");
+  await get("queue-total").filter({ hasText: "1 waiting" }).waitFor();
+  assert.equal(await get("topic").inputValue(), "labels.print");
+  await get("topic").selectOption("orders.web");
+  await get("queue").filter({ hasText: "No messages waiting" }).waitFor();
+  await click("refresh");
+  await get("queue").filter({ hasText: "No messages waiting" }).waitFor();
+  assert.equal(await get("topic").inputValue(), "orders.web");
+  await p.getByRole("button", { name: "Inspect queue labels.print" }).click();
+  assert.equal(await get("topic").inputValue(), "labels.print");
   await get("queue").filter({ hasText: "Read only" }).waitFor();
   assert.equal(
     await p.getByRole("button", { name: /^Review dead letter/ }).count(),
@@ -170,6 +187,8 @@ async function visit(t, browser, binary, name, width, scheme) {
   assert.equal((await post).status(), 200);
   await get("queue").filter({ hasText: "No messages waiting" }).waitFor();
   assert.equal(replays, 1);
+  assert.equal(await get("topic").inputValue(), "labels.print");
+  assert.equal(await get("queue-total").textContent(), "All queues clear");
   await p.getByRole("link", { name: "Live flow" }).click();
   await p.locator("#events .replayed").first().waitFor();
   await p
@@ -219,6 +238,27 @@ async function visit(t, browser, binary, name, width, scheme) {
   );
   assert.equal((await p.content()).includes(token), false);
   assert.equal((await p.content()).includes(reader), false);
+  assert.equal(await get("backlogs").innerText(), "");
+  const before = protectedReads;
+  // Simulate deployment configurations on the same dashboard. A deep link
+  // must not prompt for credentials that this service cannot use.
+  hint = "off";
+  await p.reload();
+  await get("inactive-title")
+    .filter({ hasText: "Only handler statistics" })
+    .waitFor();
+  assert.equal(await get("token").isVisible(), false);
+  assert.equal(await get("pause").isDisabled(), true);
+  await p.getByRole("link", { name: "Dead letters" }).click();
+  await get("inactive").waitFor();
+  assert.equal(await get("token").isVisible(), false);
+  hint = "flow";
+  await p.reload();
+  await get("inactive-title").filter({ hasText: "No native" }).waitFor();
+  assert.equal(await get("token").isVisible(), false);
+  await p.getByRole("link", { name: "Live flow" }).click();
+  await get("token").waitFor();
+  assert.equal(protectedReads, before);
   assert.deepEqual(errors, []);
 }
 function canLaunchWebKit() {

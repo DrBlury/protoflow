@@ -15,6 +15,7 @@ import (
 	_ "github.com/lib/pq" // PostgreSQL driver
 
 	"github.com/drblury/protoflow/transport"
+	"github.com/drblury/protoflow/transport/internal/lease"
 )
 
 // TransportName is the name used to register this transport.
@@ -305,146 +306,110 @@ func (t *Transport) pollMessages(ctx context.Context, topic string, msgChan chan
 	}
 }
 
-func (t *Transport) fetchAndLockMessage(ctx context.Context, topic string) (int64, *message.Message, bool) {
-	now := time.Now().UTC()
-	lockUntil := now.Add(t.config.LockTimeout)
-
-	// #nosec G201 - schema name is validated/sanitized via withDefaults()
+func (t *Transport) fetchAndLockMessage(ctx context.Context, topic string) (lease.Claim, *message.Message, error) {
+	// Use the database clock across replicas and keep the exact returned
+	// timestamp. PostgreSQL stores microseconds, not Go's nanoseconds.
+	// #nosec G201 -- New validates the schema identifier.
 	query := fmt.Sprintf(`
 		UPDATE %[1]s.messages
-		SET locked_until = $1
+		SET locked_until = statement_timestamp() + $1 * INTERVAL '1 microsecond'
 		WHERE id = (
 			SELECT id FROM %[1]s.messages
-			WHERE topic = $2
-			AND status = 'pending'
-			AND available_at <= $3
-			AND (locked_until IS NULL OR locked_until < $3)
-			ORDER BY available_at ASC
+			WHERE topic = $2 AND status = 'pending'
+			AND available_at <= statement_timestamp()
+			AND (locked_until IS NULL OR locked_until < statement_timestamp())
+			ORDER BY available_at, id
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
 		)
-		RETURNING id, uuid, payload, metadata
+		RETURNING id, locked_until, coalesce(retry_count,0), uuid, payload, metadata
 	`, t.config.SchemaName)
-
-	var id int64
+	var claim lease.Claim
 	var uuid string
-	var payload []byte
-	var metadataJSON []byte
-
-	err := t.db.QueryRowContext(ctx, query, lockUntil, topic, now).Scan(&id, &uuid, &payload, &metadataJSON)
+	var payload, metadata []byte
+	err := t.db.QueryRowContext(ctx, query, max(1, t.config.LockTimeout.Microseconds()), topic).
+		Scan(&claim.ID, &claim.Until, &claim.RetryCount, &uuid, &payload, &metadata)
 	if err != nil {
-		if err != sql.ErrNoRows && t.logger != nil {
-			t.logger.Error("failed to fetch and lock message", err, nil)
-		}
-		return 0, nil, false
+		return claim, nil, err
 	}
-
-	metadata := make(message.Metadata)
-	if len(metadataJSON) > 0 {
-		if err := json.Unmarshal(metadataJSON, &metadata); err != nil && t.logger != nil {
+	msg := message.NewMessage(uuid, payload)
+	if len(metadata) > 0 {
+		if err := json.Unmarshal(metadata, &msg.Metadata); err != nil && t.logger != nil {
 			t.logger.Error("failed to unmarshal metadata", err, nil)
 		}
 	}
-
-	msg := message.NewMessage(uuid, payload)
-	msg.SetContext(ctx)
-	msg.Metadata = metadata
-	return id, msg, true
-}
-
-func (t *Transport) handleMessageResult(ctx context.Context, id int64, topic string, msg *message.Message) {
-	select {
-	case <-msg.Acked():
-		t.ackMessage(ctx, id)
-	case <-msg.Nacked():
-		t.nackMessage(ctx, id, topic)
-	case <-ctx.Done():
-		t.unlockMessage(ctx, id)
-	case <-t.closedChan:
-		t.unlockMessage(ctx, id)
-	}
+	return claim, msg, nil
 }
 
 func (t *Transport) processAvailableMessages(ctx context.Context, topic string, msgChan chan *message.Message) {
-	id, msg, found := t.fetchAndLockMessage(ctx, topic)
-	if !found {
-		return
+	claim, msg, err := t.fetchAndLockMessage(ctx, topic)
+	if err == nil {
+		err = claim.Deliver(ctx, t.closedChan, msgChan, msg, t.config.LockTimeout, t.renew, t.finish)
 	}
-
-	select {
-	case msgChan <- msg:
-		t.handleMessageResult(ctx, id, topic, msg)
-	case <-ctx.Done():
-		t.unlockMessage(ctx, id)
-	case <-t.closedChan:
-		t.unlockMessage(ctx, id)
+	if err != nil && err != sql.ErrNoRows && ctx.Err() == nil && t.logger != nil {
+		t.logger.Error("PostgreSQL delivery failed", err, nil)
 	}
 }
 
-func (t *Transport) ackMessage(ctx context.Context, id int64) {
-	// #nosec G201 - schema name is validated/sanitized via withDefaults()
-	query := fmt.Sprintf(`DELETE FROM %s.messages WHERE id = $1`, t.config.SchemaName)
-	_, err := t.db.ExecContext(ctx, query, id)
-	if err != nil && t.logger != nil {
-		t.logger.Error("failed to ack message", err, nil)
-	}
+func (t *Transport) renew(ctx context.Context, claim lease.Claim) (time.Time, error) {
+	// #nosec G201 -- New validates the schema identifier.
+	query := fmt.Sprintf(`UPDATE %s.messages
+		SET locked_until = statement_timestamp() + $3 * INTERVAL '1 microsecond'
+		WHERE id = $1 AND locked_until = $2 RETURNING locked_until`, t.config.SchemaName)
+	var until time.Time
+	err := t.db.QueryRowContext(ctx, query, claim.ID, claim.Until, max(1, t.config.LockTimeout.Microseconds())).Scan(&until)
+	return until, err
 }
 
-func (t *Transport) nackMessage(ctx context.Context, id int64, topic string) {
-	var retryCount int
-	// #nosec G201 - schema name is validated/sanitized via withDefaults()
-	query := fmt.Sprintf(`SELECT retry_count FROM %s.messages WHERE id = $1`, t.config.SchemaName)
-	err := t.db.QueryRowContext(ctx, query, id).Scan(&retryCount)
+func (t *Transport) finish(ctx context.Context, claim lease.Claim, result lease.Result) error {
+	args := []any{claim.ID, claim.Until}
+	var query string
+	switch {
+	case result == lease.Ack:
+		query = `DELETE FROM %s.messages WHERE id = $1 AND locked_until = $2`
+	case result == lease.Release:
+		query = `UPDATE %s.messages SET locked_until = NULL WHERE id = $1 AND locked_until = $2`
+	case claim.RetryCount >= t.config.MaxRetries:
+		return t.moveToDLQ(ctx, claim)
+	default:
+		query = `UPDATE %s.messages SET retry_count = retry_count + 1, locked_until = NULL,
+			available_at = statement_timestamp() + $3 * INTERVAL '1 second'
+			WHERE id = $1 AND locked_until = $2`
+		args = append(args, 1<<claim.RetryCount)
+	}
+	// #nosec G201 -- Queries are fixed above. New validates the schema identifier.
+	res, err := t.db.ExecContext(ctx, fmt.Sprintf(query, t.config.SchemaName), args...)
 	if err != nil {
-		if t.logger != nil {
-			t.logger.Error("failed to get retry count", err, nil)
-		}
-		return
+		return err
 	}
-
-	if retryCount >= t.config.MaxRetries {
-		// #nosec G201 - schema name is validated/sanitized via withDefaults()
-		moveToDLQ := fmt.Sprintf(`
-			WITH moved AS (
-				DELETE FROM %[1]s.messages WHERE id = $1
-				RETURNING uuid, topic, payload, metadata, retry_count
-			)
-			INSERT INTO %[1]s.dead_letter_queue (uuid, original_topic, payload, metadata, error_message, retry_count)
-			SELECT uuid, topic, payload, metadata, 'max retries exceeded', retry_count FROM moved
-		`, t.config.SchemaName)
-
-		_, err = t.db.ExecContext(ctx, moveToDLQ, id)
-		if err != nil && t.logger != nil {
-			t.logger.Error("failed to move message to DLQ", err, nil)
-		}
-	} else {
-		backoffSeconds := 1 << retryCount
-		availableAt := time.Now().UTC().Add(time.Duration(backoffSeconds) * time.Second)
-		// #nosec G201 - schema name is validated/sanitized via withDefaults()
-		query := fmt.Sprintf(`
-			UPDATE %s.messages
-			SET retry_count = retry_count + 1,
-			    locked_until = NULL,
-			    available_at = $1
-			WHERE id = $2
-		`, t.config.SchemaName)
-		_, err = t.db.ExecContext(ctx, query, availableAt, id)
-		if err != nil && t.logger != nil {
-			t.logger.Error("failed to nack message", err, nil)
-		}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return sql.ErrNoRows
 	}
+	return err
 }
 
-func (t *Transport) unlockMessage(ctx context.Context, id int64) {
-	// Unlocking runs during shutdown, after cancellation of the poll loop.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	// #nosec G201 - schema name is validated/sanitized via withDefaults()
-	query := fmt.Sprintf(`UPDATE %s.messages SET locked_until = NULL WHERE id = $1`, t.config.SchemaName)
-	_, err := t.db.ExecContext(ctx, query, id)
-	if err != nil && t.logger != nil {
-		t.logger.Error("failed to unlock message", err, nil)
+// A suppressed insertion must also roll back removal of the delivery. As
+// with replay, commit only after the destination confirms the new row.
+func (t *Transport) moveToDLQ(ctx context.Context, claim lease.Claim) error {
+	// #nosec G201 -- New validates the schema identifier.
+	query := fmt.Sprintf(`WITH moved AS (
+		DELETE FROM %[1]s.messages WHERE id = $1 AND locked_until = $2
+		RETURNING uuid, topic, payload, metadata, retry_count
+	)
+	INSERT INTO %[1]s.dead_letter_queue (uuid, original_topic, payload, metadata, error_message, retry_count)
+	SELECT uuid, topic, payload, metadata, 'max retries exceeded', retry_count FROM moved
+	RETURNING id`, t.config.SchemaName)
+	tx, err := t.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
+	defer func() { _ = tx.Rollback() }()
+	var id int64
+	if err := tx.QueryRowContext(ctx, query, claim.ID, claim.Until).Scan(&id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Close closes the transport and releases resources.

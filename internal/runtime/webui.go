@@ -64,6 +64,16 @@ func (s *Service) handleGetHandlers(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// Public capability hints let the console explain which views are
+	// available before asking for a token. Never expose a role or a count.
+	mode := "off"
+	if s.operations != nil {
+		mode = "flow"
+		if s.operations.dlq != nil {
+			mode = "queues"
+		}
+	}
+	w.Header().Set("X-Protoflow-Operations", mode)
 	rows := s.handlers
 	if rows == nil {
 		rows = []*HandlerInfo{}

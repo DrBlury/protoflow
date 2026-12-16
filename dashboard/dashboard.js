@@ -117,7 +117,12 @@
       headers: access ? { Authorization: "Bearer " + access } : {},
     });
     if (!response.ok) throw new APIError(response.status);
-    return response.json();
+    const data = await response.json();
+    if (path === "/api/handlers" && !signal.aborted) {
+      // Older hosts may omit the hint. Let the authenticated read decide.
+      capability = response.headers.get("X-Protoflow-Operations") || "unknown";
+    }
+    return data;
   }
 
   // Derive current activity from this browser's consecutive snapshots. A process
@@ -288,7 +293,8 @@
 
   // The token is deliberately held in a closure. Never put it in a query string,
   // platform storage, error message or exported event bundle.
-  let token = "",
+  let capability = "",
+    token = "",
     events = [],
     visible = [],
     correlation = "",
@@ -296,8 +302,38 @@
     selection,
     busy = false;
   const pageSize = 20;
-  const gateMessage =
-    "For a generated service, use PROTOFLOW_OPERATIONS_READ_TOKEN to inspect or PROTOFLOW_OPERATIONS_TOKEN to replay. Check the private .env file.";
+  // Only offer credentials when the service can use them. A direct link
+  // to a protected panel must check the same capability as Overview.
+  function showAccess() {
+    const off = capability === "off";
+    const unavailable =
+      off || (tab === "dead-letters" && capability === "flow");
+    const overview = tab === "overview";
+    $("inactive").hidden = !unavailable;
+    const locked = !token || !capability || unavailable;
+    $("gate").hidden = !!token || !capability || unavailable;
+    // Keep an explicit way to forget a token during a network failure,
+    // including before the first authenticated response is available.
+    $("lock").hidden = !token;
+    $("pause").disabled = !overview && locked;
+    $("stream").hidden = locked || tab !== "stream";
+    $("dead-letters").hidden = locked || tab !== "dead-letters";
+    if (overview) return false;
+    if (unavailable) {
+      $("inactive-title").textContent = off
+        ? "Only handler statistics are enabled"
+        : "No native dead-letter queue";
+      $("inactive-note").textContent = off
+        ? "Configure an operations read token and restart this service to follow messages. For a new Hatch service, choose Live flow under Setup."
+        : "Queue review requires a SQLite or PostgreSQL message transport with registered consumers. A separate application database does not enable it.";
+      status("Unavailable");
+      $("clock").textContent = "Handler statistics available";
+    } else if (capability && !token) {
+      status("Locked");
+      $("clock").textContent = "Operations token required";
+    }
+    return locked;
+  }
   function lock() {
     cancelRead();
     token = "";
@@ -313,7 +349,7 @@
         "";
     for (const id of ["events", "queue", "selection", "topic"])
       $(id).replaceChildren();
-    $("gateNote").textContent = gateMessage;
+    clearSummary();
     $("token").value = "";
     $("access").textContent = "";
     $("access").hidden = true;
@@ -330,8 +366,9 @@
     $("gate").hidden = false;
     $("lock").hidden = $("stream").hidden = $("dead-letters").hidden = true;
     message("");
-    status("Locked");
+    showAccess();
   }
+  window.addEventListener("pagehide", lock);
   $("lock").onclick = () => {
     lock();
     $("token").focus();
@@ -597,9 +634,45 @@
       );
     replaceResults("queue", frag);
   }
+  function clearSummary() {
+    $("queue-summary").hidden = true;
+    for (const id of ["queue-total", "queue-scope", "backlogs"])
+      $(id).replaceChildren();
+  }
+  function showSummary(counts) {
+    const waiting = Array.from(counts).filter(([, n]) => n > 0);
+    const total = waiting.reduce((sum, [, n]) => sum + n, 0);
+    $("queue-summary").hidden = false;
+    $("queue-total").textContent = total
+      ? count(total) + " waiting for review"
+      : "All queues clear";
+    $("queue-scope").textContent =
+      count(waiting.length) +
+      " of " +
+      count(counts.size) +
+      " input " +
+      (counts.size === 1 ? "topic" : "topics") +
+      " with dead letters";
+    const frag = document.createDocumentFragment();
+    for (const [topic, n] of waiting) {
+      const button = action(
+        "",
+        () => {
+          if ($("topic").value === topic) return;
+          $("topic").value = topic;
+          $("topic").onchange();
+        },
+        "Inspect queue " + topic,
+      );
+      button.setAttribute("aria-pressed", String(topic === $("topic").value));
+      button.append(el("span", "", topic), el("span", "amount", count(n)));
+      frag.append(button);
+    }
+    replaceResults("backlogs", frag);
+  }
   async function loadOps(signal) {
     const path =
-      "/api/events?limit=512" +
+      (tab === "stream" ? "/api/events?limit=512" : "/api/events?limit=1") +
       (tab === "stream" && correlation
         ? "&correlation_id=" + encodeURIComponent(correlation)
         : "");
@@ -625,8 +698,25 @@
     const supported = data.dlq_supported && topics.length;
     $("unsupported").hidden = !!supported;
     $("review").hidden = !supported;
-    if (!supported) return;
+    if (!supported) {
+      clearSummary();
+      $("topic").replaceChildren();
+      $("queue").replaceChildren();
+      return;
+    }
     const picker = $("topic");
+    const counts = new Map();
+    if (data.dlq_summary) {
+      const summary = await read("/api/dlq/summary", signal, token);
+      if (signal.aborted) return;
+      for (const row of summary.items) {
+        if (!Number.isSafeInteger(row.count) || row.count < 0)
+          throw Error("count");
+        counts.set(row.topic, row.count);
+      }
+      if (counts.size !== topics.length || !topics.every((t) => counts.has(t)))
+        throw Error("queues");
+    }
     if (
       JSON.stringify(topics) !==
       JSON.stringify(Array.from(picker.options, (o) => o.value))
@@ -635,9 +725,23 @@
       picker.replaceChildren(
         ...topics.map((topic) => new Option(topic, topic)),
       );
+      // Start on a queue with work. Subsequent refreshes must not change
+      // the operator's selection, even after its last item is replayed.
       if (topics.includes(last)) picker.value = last;
-      else offset = 0;
+      else {
+        picker.value = topics.find((t) => counts.get(t) > 0) || topics[0];
+        offset = 0;
+        $("queue").replaceChildren();
+      }
     }
+    for (const opt of picker.options) {
+      const label = counts.size
+        ? opt.value + " · " + count(counts.get(opt.value))
+        : opt.value;
+      if (opt.text !== label) opt.text = label;
+    }
+    if (counts.size) showSummary(counts);
+    else clearSummary();
     const page = await read(
       "/api/dlq?" +
         new URLSearchParams({ topic: picker.value, limit: pageSize, offset }),
@@ -750,18 +854,17 @@
   async function refresh(force = false) {
     cancelRead();
     if (document.hidden || $("confirm").open || (paused && !force)) return;
-    if (tab !== "overview" && !token) {
-      status("Locked");
-      return;
-    }
+    if (capability && showAccess()) return;
     const controller = (pending = new AbortController());
     const deadline = setTimeout(() => controller.abort(), 9000);
     try {
-      if (tab === "overview") {
+      if (tab === "overview" || !capability) {
         const data = await read("/api/handlers", controller.signal);
         if (pending !== controller) return;
         handlerData(data);
-      } else await loadOps(controller.signal);
+        if (showAccess()) return;
+      }
+      if (tab !== "overview") await loadOps(controller.signal);
       if (pending !== controller) return;
       message("");
       $("clock").textContent = "Updated " + clock(Date.now());
@@ -787,7 +890,11 @@
       clearTimeout(deadline);
       if (controller === pending) {
         pending = null;
-        if (!paused && !document.hidden)
+        if (
+          !paused &&
+          !document.hidden &&
+          (tab === "overview" || token || !capability)
+        )
           timer = setTimeout(
             () => refresh(),
             tab === "dead-letters" ? 5000 : 2000,
@@ -811,8 +918,7 @@
     $("opHint").textContent = stream
       ? "Follow one request across publishers and handlers."
       : "Inspect failed deliveries and replay one message at a time.";
-    $("stream").hidden = !stream || !token;
-    $("dead-letters").hidden = stream || !token;
+    showAccess();
     message("");
     $("clock").textContent = "Waiting for data";
     if (overview || token) status("Connecting");
@@ -843,7 +949,7 @@
     )
       return;
     if (event.key === " ") {
-      if (tab !== "overview" && !token) return;
+      if ($("pause").disabled) return;
       event.preventDefault();
       pause(!paused);
     } else if (event.key === "/") {
