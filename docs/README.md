@@ -7,6 +7,10 @@ Choose the path that matches the work in front of you.
 | See the first message arrive | [Run a standalone order](../examples/simple/main.go) |
 | Connect an API, event and worker | [HTTP to events with Hatch and APIWeaver](http-to-events.md) |
 | Replace a crashed pod without applying a change twice | [Transactional workers](transactional-workers.md) |
+| Receive independent copies, join results or schedule a deadline | [Workflows](workflows.md) |
+| Stop repeated crashes and review work | [Interrupted deliveries](interrupted-deliveries.md) |
+| Limit recovery access to a team | [Individual accounts and audit](operations-access.md) |
+| Upgrade or restore a PostgreSQL service | [Schema checks, migrations and retention](postgres-upgrades.md) |
 | Queue commands and recover a lost delivery | [Command journal and idempotent retries](command-journal.md) |
 | Choose a payload contract | [JSON, protobuf and raw handlers](handlers/README.md) |
 | Handle startup, retries and shutdown | [Service lifecycle](configuration/README.md#service-lifecycle) |

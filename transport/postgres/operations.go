@@ -41,7 +41,7 @@ func (t *Transport) FindDeadLetters(ctx context.Context, topic string, filter tr
 // ReplayDeadLetter atomically claims a row in the selected topic and restores
 // the original delivery identity. A failed insert rolls back the entire move.
 func (t *Transport) ReplayDeadLetter(ctx context.Context, topic string, id int64) (transport.DeadLetter, error) {
-	return t.replayDeadLetter(ctx, topic, id, "")
+	return t.replayDeadLetter(ctx, topic, id, "", nil)
 }
 
 // ReplayReviewedDeadLetter rolls back the move if any reviewed field changed.
@@ -49,10 +49,19 @@ func (t *Transport) ReplayReviewedDeadLetter(ctx context.Context, topic string, 
 	if len(revision) != 64 {
 		return transport.DeadLetter{}, transport.ErrDeadLetterChanged
 	}
-	return t.replayDeadLetter(ctx, topic, id, revision)
+	return t.replayDeadLetter(ctx, topic, id, revision, nil)
 }
 
-func (t *Transport) replayDeadLetter(ctx context.Context, topic string, id int64, revision string) (transport.DeadLetter, error) {
+// ReplayAuditedDeadLetter commits the reviewed move and operator decision
+// together. An empty revision is reserved for legacy bearer clients.
+func (t *Transport) ReplayAuditedDeadLetter(ctx context.Context, audit OperationAudit) (transport.DeadLetter, error) {
+	if audit.Action != "replay" || audit.Topic == "" || audit.QueueID <= 0 {
+		return transport.DeadLetter{}, errors.New("postgres: invalid audited replay")
+	}
+	return t.replayDeadLetter(ctx, audit.Topic, audit.QueueID, audit.Revision, &audit)
+}
+
+func (t *Transport) replayDeadLetter(ctx context.Context, topic string, id int64, revision string, audit *OperationAudit) (transport.DeadLetter, error) {
 	// #nosec G201 -- New validates the schema identifier.
 	query := fmt.Sprintf(`WITH claimed AS (
 		DELETE FROM %[1]s.dead_letter_queue WHERE id = $1 AND original_topic = $2
@@ -78,6 +87,11 @@ func (t *Transport) replayDeadLetter(ctx context.Context, topic string, id int64
 	}
 	if revision != "" && entry.Revision(topic) != revision {
 		return transport.DeadLetter{}, transport.ErrDeadLetterChanged
+	}
+	if audit != nil {
+		if err = t.RecordAudit(ctx, tx, *audit, "replayed"); err != nil {
+			return transport.DeadLetter{}, err
+		}
 	}
 	return entry, tx.Commit()
 }

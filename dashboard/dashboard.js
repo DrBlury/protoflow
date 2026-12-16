@@ -112,19 +112,62 @@
       this.status = status;
     }
   }
+  // The actual session handle is an HTTP-only cookie. A non-secret binding
+  // prevents a reviewed action from running under a new login in another tab.
+  const session = Symbol("SSO");
+  let login = "",
+    binding = "",
+    expires,
+    sessionTimer;
+  function auth(access, headers = {}) {
+    if (access === session) {
+      headers["X-Protoflow-Session"] = "1";
+      if (binding) headers["X-Protoflow-Binding"] = binding;
+      return {
+        credentials: "same-origin",
+        referrerPolicy: "same-origin",
+        headers,
+      };
+    }
+    if (access) headers.Authorization = "Bearer " + access;
+    return { credentials: "omit", headers };
+  }
+  function checkSession(response) {
+    const current = response.headers.get("X-Protoflow-Binding"),
+      seconds = Number(response.headers.get("X-Protoflow-TTL"));
+    if (
+      !current ||
+      (binding && binding !== current) ||
+      !Number.isInteger(seconds) ||
+      seconds <= 0 ||
+      seconds > 900
+    )
+      throw new APIError(401);
+    binding = current;
+    expires = Date.now() + seconds * 1000;
+    clearTimeout(sessionTimer);
+    sessionTimer = setTimeout(expireSession, seconds * 1000);
+  }
+  function expireSession() {
+    if (token !== session) return;
+    lock();
+    message("Your session ended. Sign in again to continue.");
+  }
   async function read(path, signal, access = "") {
     const response = await fetch(path, {
       signal,
       cache: "no-store",
       redirect: "error",
-      credentials: "omit",
-      headers: access ? { Authorization: "Bearer " + access } : {},
+      ...auth(access),
     });
     if (!response.ok) throw new APIError(response.status);
     const data = await response.json();
+    if (signal.aborted) return;
+    if (access === session) checkSession(response);
     if (path === "/api/handlers" && !signal.aborted) {
       // Older hosts may omit the hint. Let the authenticated read decide.
       capability = response.headers.get("X-Protoflow-Operations") || "unknown";
+      login = response.headers.get("X-Protoflow-Login") || "";
     }
     return data;
   }
@@ -303,6 +346,7 @@
   // platform storage, error message or exported event bundle.
   let capability = "",
     token = "",
+    auditing = false,
     events = [],
     visible = [],
     correlation = "",
@@ -321,19 +365,34 @@
     id: "Queue ID",
   };
   const pageSize = 20;
+  function recordView() {
+    return tab === "audit" || tab === "interruptions";
+  }
   // Only offer credentials when the service can use them. A direct link
   // to a protected panel must check the same capability as Overview.
   function showAccess() {
     const off = capability === "off";
     const unavailable =
       off || (tab === "dead-letters" && capability === "flow");
-    const overview = tab === "overview";
-    $("gate-title").textContent =
-      tab === "stream" && correlation
+    const overview = tab === "overview" && (!login || !!token);
+    const parent = overview ? $("overviewHead") : $("opsHead");
+    if ($("role").parentNode !== parent) parent.append($("role"));
+    $("overview").hidden = !overview;
+    $("ops").hidden = overview;
+    $("raw").hidden = !!login;
+    $("role").hidden = !token || (overview && !login);
+    $("account").hidden = !login;
+    $("unlockForm").hidden =
+      $("access-guide").hidden =
+      $("gateNote").hidden =
+        login === "oidc";
+    $("gate-title").textContent = login
+      ? "Sign in to your console"
+      : tab === "stream" && correlation
         ? "Unlock to follow this request"
         : "Unlock message activity";
     $("inactive").hidden = !unavailable;
-    $("replay-guide").hidden = tab !== "dead-letters";
+    $("replay-guide").hidden = login === "oidc" || tab !== "dead-letters";
     $("token").setAttribute(
       "aria-describedby",
       tab === "dead-letters"
@@ -345,9 +404,11 @@
     // Keep an explicit way to forget a token during a network failure,
     // including before the first authenticated response is available.
     $("lock").hidden = !token;
+    $("lock").textContent = token === session ? "Sign out" : "Lock console";
     $("pause").disabled = !overview && locked;
     $("stream").hidden = locked || tab !== "stream";
     $("dead-letters").hidden = locked || tab !== "dead-letters";
+    $("records").hidden = locked || !recordView();
     if (overview) return false;
     if (unavailable) {
       $("inactive-title").textContent = off
@@ -360,13 +421,27 @@
       $("clock").textContent = "Handler statistics available";
     } else if (capability && !token) {
       status("Locked");
-      $("clock").textContent = "Operations token required";
+      $("clock").textContent = login
+        ? "Sign in required"
+        : "Operations token required";
     }
     return locked;
   }
   function lock() {
     cancelRead();
+    clearTimeout(sessionTimer);
+    expires = undefined;
+    binding = "";
     token = "";
+    auditing = false;
+    $("audit-link").hidden = $("interruptions-link").hidden = true;
+    resetRecords(true);
+    if (login) {
+      $("query").value = $("state").value = "";
+      handlerData([]);
+      samples.length = 0;
+      previous = undefined;
+    }
     correlation = "";
     reviewable.clear();
     groupedSearch = false;
@@ -388,6 +463,8 @@
     clearSummary();
     $("token").value = "";
     $("access").textContent = "";
+    $("access").removeAttribute("title");
+    if ($("extraLink")) $("extraLink").hidden = true;
     $("access").hidden = true;
     $("toast").hidden = true;
     $("toast").textContent = "";
@@ -399,15 +476,58 @@
     $("tracing").textContent = "";
     $("tracing").hidden = true;
     $("confirm").close();
+    $("reason").value = "";
     $("gate").hidden = false;
     $("lock").hidden = $("stream").hidden = $("dead-letters").hidden = true;
     message("");
     showAccess();
   }
   window.addEventListener("pagehide", lock);
-  $("lock").onclick = () => {
+  async function accountRequest(path) {
+    const response = await fetch("/api/auth/" + path, {
+      method: "POST",
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(9000),
+      ...auth(session),
+    });
+    if (!response.ok) throw new APIError(response.status);
+    return response;
+  }
+  $("signin").onclick = async () => {
+    message("");
+    $("signin").disabled = true;
+    try {
+      const { url } = await (await accountRequest("start")).json();
+      const target = new URL(url);
+      if (target.protocol !== "https:" || target.username || target.password)
+        throw Error("issuer");
+      location.assign(target.href);
+    } catch {
+      message(
+        "Could not start sign-in. Check the console address or ask the service owner for help.",
+      );
+    } finally {
+      $("signin").disabled = false;
+    }
+  };
+  $("lock").onclick = async () => {
+    const signOut = token === session;
     lock();
-    $("token").focus();
+    if (signOut) {
+      $("signin").disabled = true;
+      try {
+        await accountRequest("logout");
+        notify("Signed out of this console.");
+      } catch {
+        message(
+          "View cleared. Sign-out was not confirmed. Reload and sign out again before leaving this device.",
+        );
+      } finally {
+        $("signin").disabled = false;
+        $("signin").focus();
+      }
+    } else $("token").focus();
   };
   $("unlockForm").onsubmit = (e) => {
     e.preventDefault();
@@ -620,7 +740,13 @@
     visible = events.filter(
       (e) =>
         (!kind || kind === e.kind) &&
-        matches(term, [e.handler, e.topic, e.message_id, e.correlation_id, e.instance || ""]),
+        matches(term, [
+          e.handler,
+          e.topic,
+          e.message_id,
+          e.correlation_id,
+          e.instance || "",
+        ]),
     );
     if (correlation) visible.reverse();
     $("position").textContent = visible.length + " shown";
@@ -717,7 +843,7 @@
       : null;
     list.replaceChildren(fragment);
     if (focused)
-      Array.from(list.querySelectorAll("button"))
+      Array.from(list.querySelectorAll("[data-focus-key]"))
         .find((x) => x.dataset.focusKey === focused)
         ?.focus({ preventScroll: true });
   }
@@ -989,25 +1115,53 @@
     const data = await read(path, signal, token);
     if (signal.aborted) return;
     if (!Array.isArray(data.items)) throw Error("events");
+    const topics = data.dlq_topics || [];
+    const writes = Array.isArray(data.replay_topics)
+      ? new Set(data.replay_topics)
+      : new Set(data.can_replay ? topics : []);
+    auditing = data.audit === true;
+    if ($("extraLink")) $("extraLink").hidden = false;
+    $("audit-link").hidden = !auditing;
+    $("interruptions-link").hidden = data.interruptions !== true;
     $("lock").hidden = false;
     $("access").hidden = !data.dlq_supported;
-    $("access").textContent = data.can_replay ? "Operator" : "Read only";
+    const role = writes.size
+      ? writes.size < topics.length
+        ? "Limited operator"
+        : "Operator"
+      : "Read only";
+    const actor = token === session ? data.identity?.actor : "";
+    $("access").textContent = actor ? actor + " · " + role : role;
+    $("access").title = actor ? data.identity.issuer + " · " + actor : role;
     $("gate").hidden = true;
     $("stream").hidden = tab !== "stream";
     $("dead-letters").hidden = tab !== "dead-letters";
-    const topics = data.dlq_topics || [];
     const checked = data.dlq_review === true;
     reviewable = new Set(checked ? topics : []);
     groupedSearch =
       checked && data.dlq_summary === true && data.dlq_search === true;
+    if (tab === "overview") return;
+    if (recordView()) {
+      if ($(tab + "-link").hidden) {
+        $("records").hidden = true;
+        $("inactive").hidden = false;
+        $("inactive-title").textContent = "This view is unavailable";
+        $("inactive-note").textContent =
+          "Ask the service owner about PostgreSQL queue support for this deployment.";
+        return;
+      }
+      await loadRecords(signal, topics, writes);
+      return;
+    }
     if (tab === "stream") {
       events = data.items;
-      $("flowNote").textContent =
-        data.shared
-          ? "Shared across replicas in PostgreSQL. Select a request to search the recent history. Up to " + data.capacity + " matches are shown. Payloads are excluded."
-          : "Select a correlation ID to follow a request. This process keeps up to " +
-        data.capacity +
-        " recent events in memory. Payloads are excluded. Exported metadata includes identifiers.";
+      $("flowNote").textContent = data.shared
+        ? "Shared across replicas in PostgreSQL. Select a request to search the recent history. Up to " +
+          data.capacity +
+          " matches are shown. Payloads are excluded."
+        : "Select a correlation ID to follow a request. This process keeps up to " +
+          data.capacity +
+          " recent events in memory. Payloads are excluded. Exported metadata includes identifiers.";
       showEvents();
       return;
     }
@@ -1117,7 +1271,7 @@
       offset = Math.max(0, Math.floor((page.total - 1) / pageSize) * pageSize);
       return loadOps(signal);
     }
-    showQueue(page, data.can_replay, checked);
+    showQueue(page, writes.has(picker.value), checked);
   }
   $("topic").onchange = () => {
     chooseMatch = false;
@@ -1137,25 +1291,302 @@
     refresh(true);
   };
   $("refresh").onclick = () => refresh(true);
-  function review(topic, entry) {
+  // Interruptions can leave the queue while waiting for review. Audit IDs
+  // instead remain stable and make a cursor independent of newer decisions.
+  let recordOffset = 0,
+    cursors = [],
+    nextCursor = "",
+    lastRows = "";
+  function resetRecords(clear = false) {
+    if (clear) {
+      recordOffset = 0;
+      cursors = [];
+      $("recordTopic").replaceChildren();
+    }
+    lastRows = nextCursor = "";
+    $("recordRows").replaceChildren();
+    $("recordsTitle").textContent =
+      $("recordsCount").textContent =
+      $("recordRange").textContent =
+      $("recordNote").textContent =
+        "";
+    $("recordPrev").disabled = $("recordNext").disabled = true;
+  }
+  $("recordRefresh").onclick = () => refresh(true);
+  $("recordTopic").onchange = () => {
+    recordOffset = 0;
+    cursors = [];
+    resetRecords();
+    refresh(true);
+  };
+  $("recordNext").onclick = () => {
+    if (tab === "audit") cursors.push(nextCursor);
+    else recordOffset += pageSize;
+    resetRecords();
+    refresh(true);
+  };
+  $("recordPrev").onclick = () => {
+    if (tab === "audit") cursors.pop();
+    else recordOffset = Math.max(0, recordOffset - pageSize);
+    resetRecords();
+    refresh(true);
+  };
+  function recordDetails(id, label, pairs) {
+    const box = el("details", "record-details");
+    box.dataset.record = id;
+    const toggle = el("summary", "flex", label);
+    toggle.dataset.focusKey = "record-" + id;
+    toggle.append(icon("down"));
+    const info = el("dl");
+    info.append(...pairs);
+    box.append(toggle, info);
+    return box;
+  }
+  function auditRecord(item) {
+    const row = el("article", "record"),
+      summary = el("div", "record-main"),
+      who = el("div", "record-meta");
+    const success = ["replayed", "held", "hold_requested", "released"].includes(
+      item.result,
+    );
+    const reason = Array.from($("reason").options).find(
+      (o) => o.value === item.reason,
+    );
+    summary.append(
+      el("strong", "", item.topic + " · " + item.action + " #" + item.queue_id),
+      el("div", "id", reason?.text || "No reason supplied"),
+    );
+    who.append(
+      el(
+        "strong",
+        "",
+        item.issuer === "token"
+          ? "Shared " + item.actor + " token"
+          : item.actor || "Actor unavailable",
+      ),
+      el("div", "time", clock(item.at, true)),
+    );
+    row.append(
+      summary,
+      who,
+      el(
+        "span",
+        success ? "tag processed" : "tag failed",
+        item.result.replaceAll("_", " "),
+      ),
+      recordDetails(item.id, "Decision " + item.id, [
+        pair("Service", item.service),
+        pair("Issuer", item.issuer || "Unavailable"),
+        pair("Recorded at", item.at),
+        pair(
+          "Reviewed revision",
+          item.revision || "No reviewed revision recorded",
+        ),
+      ]),
+    );
+    return row;
+  }
+  function interruptionRecord(item, writes) {
+    const row = el("article", "record interruption"),
+      summary = el("div", "record-main"),
+      timeline = el("div", "record-meta");
+    const held = ["held", "hold_requested"].includes(item.state);
+    const state = {
+      held: "Held",
+      hold_requested: "Hold requested",
+      leased: "Leased",
+      available: "Available",
+    }[item.state];
+    if (!state || !Array.isArray(item.recent_interruptions))
+      throw Error("interruption");
+    summary.append(
+      el("strong", "", item.topic + " · #" + item.id),
+      el("div", "id", item.message_id || "Message ID unavailable"),
+    );
+    timeline.append(
+      el(
+        "strong",
+        "",
+        count(item.interruptions) +
+          (item.interruptions === 1 ? " interruption" : " interruptions"),
+      ),
+      el("div", "time", clock(item.last_interrupted_at, true)),
+    );
+    const allowed = item.can_manage && writes.has(item.topic);
+    const details = recordDetails(item.id, "Delivery history", [
+      pair("Created", clock(item.created_at, true)),
+      pair("Consecutive interruptions", count(item.consecutive)),
+      pair("Retries", count(item.retry_count)),
+      pair(
+        "Recent lease expiries, newest first",
+        item.recent_interruptions.map((at) => clock(at, true)).join(" · "),
+      ),
+    ]);
+    details.append(traceAction(item.correlation_id));
+    const verb = held ? "Release" : "Hold";
+    row.append(
+      summary,
+      timeline,
+      el("span", held ? "tag failed" : "tag", state),
+      allowed && /^[0-9a-f]{64}$/.test(item.revision)
+        ? action(
+            verb,
+            () => review(item.topic, item, held ? "release" : "hold"),
+            verb + " delivery " + item.id,
+          )
+        : el("span", "time", allowed ? "Unavailable" : "Read only"),
+      details,
+    );
+    return row;
+  }
+  function showRecords(rows, writes, audit) {
+    const signature = JSON.stringify([rows, [...writes]]);
+    if (signature === lastRows) return;
+    const opened = new Set(
+      Array.from(
+        $("recordRows").querySelectorAll("details[open]"),
+        (node) => node.dataset.record,
+      ),
+    );
+    const fragment = document.createDocumentFragment();
+    for (const item of rows) {
+      const row = audit ? auditRecord(item) : interruptionRecord(item, writes);
+      if (opened.has(item.id)) row.querySelector("details").open = true;
+      fragment.append(row);
+    }
+    if (!rows.length)
+      fragment.append(
+        el(
+          "p",
+          "empty",
+          audit
+            ? "No decisions recorded for these topics."
+            : "No unfinished deliveries with an expired lease.",
+        ),
+      );
+    replaceResults("recordRows", fragment);
+    lastRows = signature;
+  }
+  async function loadRecords(signal, topics, writes) {
+    const picker = $("recordTopic"),
+      audit = tab === "audit";
+    const options = ["", ...topics];
+    if (
+      JSON.stringify(options) !==
+      JSON.stringify(Array.from(picker.options, (o) => o.value))
+    ) {
+      const previous = picker.value;
+      resetRecords(true);
+      picker.replaceChildren(
+        ...options.map((t) => new Option(t || "All authorized topics", t)),
+      );
+      if (topics.includes(previous)) picker.value = previous;
+    }
+    const query = new URLSearchParams({
+      limit: audit ? pageSize + 1 : pageSize,
+    });
+    if (picker.value) query.set("topic", picker.value);
+    if (audit && cursors.length) query.set("before", cursors.at(-1));
+    if (!audit) query.set("offset", recordOffset);
+    const page = await read("/api/" + tab + "?" + query, signal, token);
+    if (signal.aborted) return;
+    if (
+      !Array.isArray(page.items) ||
+      page.items.some(
+        (item) =>
+          !validRow(item.id) ||
+          !topics.includes(item.topic) ||
+          (picker.value && item.topic !== picker.value),
+      )
+    )
+      throw Error("records");
+    if (!audit && recordOffset && page.total <= recordOffset) {
+      recordOffset = Math.max(
+        0,
+        Math.floor((page.total - 1) / pageSize) * pageSize,
+      );
+      return loadRecords(signal, topics, writes);
+    }
+    const rows = page.items.slice(0, pageSize);
+    nextCursor = page.items.length > pageSize ? rows.at(-1).id : "";
+    $("recordsTitle").textContent = audit
+      ? "Operator decisions"
+      : "Unfinished deliveries";
+    $("recordsCount").textContent = audit
+      ? "Newest first"
+      : count(page.total) + " total · " + count(page.held) + " held";
+    $("recordRange").textContent =
+      "Page " + count(1 + (audit ? cursors.length : recordOffset / pageSize));
+    $("recordPrev").disabled = audit ? !cursors.length : !recordOffset;
+    $("recordNext").disabled = audit
+      ? !nextCursor
+      : recordOffset + pageSize >= page.total ||
+        recordOffset + pageSize > 1_000_000;
+    $("recordNote").textContent = audit
+      ? "A committed decision confirms a queue change. Check Live flow for processing results. An unconfirmed request can still commit. Match the topic, action, queue ID and revision before retrying."
+      : "A hold stops the next attempt. Work already running may finish. Releasing a hold clears consecutive interruptions. Check for external side effects first.";
+    showRecords(rows, writes, audit);
+  }
+  function review(topic, entry, verb = "replay") {
     if (busy || !token) return;
     cancelRead();
     $("toast").hidden = true;
-    selection = { topic, id: entry.id, revision: entry.revision };
+    const replay = verb === "replay",
+      hold = verb === "hold";
+    selection = {
+      topic,
+      id: entry.id,
+      revision: entry.revision,
+      verb,
+      auditing,
+    };
+    $("modalHeading").textContent = replay
+      ? "Replay one message?"
+      : hold
+        ? "Hold this delivery?"
+        : "Release this delivery?";
+    $("consequence").textContent = replay
+      ? "The original consumer will receive another delivery. Side effects may run again."
+      : hold
+        ? "Stop the next attempt. This cannot cancel a running handler or undo work that already committed."
+        : "Allow the worker to try again. This clears the hold and resets consecutive interruptions. Check for external side effects first.";
+    $("retry").textContent = replay
+      ? "Replay message"
+      : hold
+        ? "Hold delivery"
+        : "Release delivery";
+    $("reasonWrap").hidden = !auditing;
+    $("reason").value = "";
+    $("retry").disabled = auditing;
     $("reviewGuard").hidden = !entry.revision;
+    $("reviewGuard").textContent = replay
+      ? "The queue will check the identifiers, failure time and retry count before moving this delivery."
+      : "If the state or worker changes during review, the queue will reject the action.";
     $("selection").replaceChildren(
       pair("Topic", topic),
       pair("Queue ID", entry.id),
       pair("Message ID", entry.message_id || "—"),
       pair("Correlation", entry.correlation_id || "—"),
-      pair("Failed at", clock(entry.failed_at, true)),
-      pair("Retries", count(entry.retry_count)),
+      ...(replay
+        ? [
+            pair("Failed at", clock(entry.failed_at, true)),
+            pair("Retries", count(entry.retry_count)),
+          ]
+        : [
+            pair("State", entry.state.replaceAll("_", " ")),
+            pair("Last interruption", clock(entry.last_interrupted_at, true)),
+          ]),
+      ...(auditing ? [pair("Revision", entry.revision)] : []),
     );
     $("confirm").showModal();
     $("cancel").focus();
   }
+  $("reason").onchange = () => {
+    $("retry").disabled = busy || !$("reason").value;
+  };
   $("confirm").onclose = () => {
     selection = null;
+    $("reason").value = "";
     $("selection").replaceChildren();
     if (!paused) refresh();
   };
@@ -1165,26 +1596,35 @@
   $("cancel").onclick = () => $("confirm").close();
   $("retry").onclick = async () => {
     if (!selection || busy || !token) return;
-    const { topic, id, revision } = selection;
-    if (!/^[0-9]+$/.test(String(id))) return;
-    busy = $("retry").disabled = $("cancel").disabled = true;
-    $("retry").textContent = "Replaying…";
+    const pendingDecision = selection;
+    const { topic, id, revision, verb, auditing } = selection;
+    const replay = verb === "replay",
+      reason = $("reason").value;
+    if (!validRow(id) || (auditing && (!reason || !revision))) return;
+    busy =
+      $("retry").disabled =
+      $("cancel").disabled =
+      $("reason").disabled =
+        true;
+    $("retry").textContent = replay ? "Replaying…" : "Saving…";
     const stop = new AbortController(),
       timeout = setTimeout(() => stop.abort(), 12000);
     try {
       const path =
-        "/api/dlq/" +
+        (replay ? "/api/dlq/" : "/api/interruptions/") +
         id +
-        "/replay?" +
+        "/" +
+        verb +
+        "?" +
         new URLSearchParams(revision ? { topic, revision } : { topic });
       const result = await fetch(path, {
         method: "POST",
         signal: stop.signal,
-        credentials: "omit",
         redirect: "error",
         cache: "no-store",
-        headers: { Authorization: "Bearer " + token },
+        ...auth(token, reason ? { "X-Protoflow-Reason": reason } : {}),
       });
+      if (selection !== pendingDecision) return;
       if (result.status === 401 || result.status === 403) {
         lock();
         notify("Access expired. Unlock the console again.");
@@ -1198,18 +1638,36 @@
       }
       if ([404, 409].includes(result.status)) {
         notify(
-          "Message was removed or is already active. The queue will refresh.",
+          replay
+            ? "Message was removed or is already active. The queue will refresh."
+            : "This delivery settled or changed state. Check the refreshed list and the audit log.",
         );
         return;
       }
-      if (!result.ok) throw Error("replay");
+      if (!result.ok) throw Error("decision");
       const saved = await result.json();
+      if (selection !== pendingDecision) return;
+      const expected = replay
+        ? ["replayed"]
+        : verb === "hold"
+          ? ["held", "hold_requested"]
+          : ["released"];
       if (
         String(saved.id) !== String(id) ||
         saved.topic !== topic ||
-        saved.state !== "replayed"
+        !expected.includes(saved.state)
       )
-        throw Error("replay");
+        throw Error("decision");
+      if (!replay) {
+        notify(
+          saved.state === "hold_requested"
+            ? "Hold requested for the next attempt. Active work may finish."
+            : saved.state === "held"
+              ? "Delivery held for review."
+              : "Hold released. The worker can try again.",
+        );
+        return;
+      }
       notify(
         "Message " +
           id +
@@ -1218,16 +1676,27 @@
           ". Follow its correlation ID in Live flow.",
       );
     } catch {
-      notify(
-        "Replay was not confirmed. Inspect the queue and live flow before trying again.",
-      );
+      if (selection === pendingDecision)
+        notify(
+          auditing
+            ? "Change unconfirmed. Check the audit log for queue ID " +
+                id +
+                " before retrying."
+            : "Replay was not confirmed. Inspect the queue and live flow before trying again.",
+        );
     } finally {
       clearTimeout(timeout);
-      busy = $("retry").disabled = $("cancel").disabled = false;
-      $("retry").textContent = "Replay message";
-      resetQueue();
-      $("confirm").close();
-      if (paused) refresh(true);
+      busy =
+        $("retry").disabled =
+        $("cancel").disabled =
+        $("reason").disabled =
+          false;
+      if (selection === pendingDecision) {
+        if (replay) resetQueue();
+        else resetRecords();
+        $("confirm").close();
+        if (paused) refresh(true);
+      }
     }
   };
 
@@ -1241,24 +1710,53 @@
     const deadline = setTimeout(() => controller.abort(), 9000);
     try {
       if (tab === "overview" || !capability) {
-        const data = await read("/api/handlers", controller.signal);
+        const bootstrap = !capability;
+        let data = await read(
+          "/api/handlers",
+          controller.signal,
+          login ? token : "",
+        );
+        if (pending !== controller) return;
+        if (bootstrap && login && location.hash !== "#signin-failed") {
+          token = session;
+          try {
+            data = await read("/api/handlers", controller.signal, session);
+          } catch (error) {
+            if (pending !== controller) return;
+            if (error.status !== 401) throw error;
+            token = "";
+          }
+        }
         if (pending !== controller) return;
         handlerData(data);
+        if (location.hash === "#signin-failed") {
+          history.replaceState(null, "", "#overview");
+          message(
+            "Sign-in didn’t complete. Check your account and ask the service owner to confirm your access.",
+          );
+        }
         if (showAccess()) return;
       }
-      if (tab !== "overview") await loadOps(controller.signal);
+      if (tab !== "overview" || (login && token && $("access").hidden))
+        await loadOps(controller.signal);
       if (pending !== controller) return;
       message("");
       $("clock").textContent = "Updated " + clock(Date.now());
       status(paused ? "Paused" : "Live", paused ? "" : "live");
     } catch (error) {
       if (pending !== controller) return;
-      if (tab !== "overview" && [401, 403, 404].includes(error.status)) {
+      if (
+        (tab !== "overview" || login) &&
+        [401, 403, 404].includes(error.status)
+      ) {
+        const wasSession = token === session;
         lock();
         message(
-          error.status === 404
-            ? "Operations unavailable. Enable the operations API on this service."
-            : "Access denied. Check the operations token and try again.",
+          wasSession
+            ? "Your session ended or changed. Sign in again to continue."
+            : error.status === 404
+              ? "Operations unavailable. Enable the operations API on this service."
+              : "Access denied. Check the operations token and try again.",
         );
         return;
       }
@@ -1275,11 +1773,11 @@
         if (
           !paused &&
           !document.hidden &&
-          (tab === "overview" || token || !capability)
+          ((tab === "overview" && !login) || token || !capability)
         )
           timer = setTimeout(
             () => refresh(),
-            tab === "dead-letters" ? 5000 : 2000,
+            tab === "dead-letters" || recordView() ? 5000 : 2000,
           );
       }
     }
@@ -1295,29 +1793,44 @@
       invalidLink = !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,30}$/.test(id);
       selectRequest(invalidLink ? "" : id);
     }
-    tab =
-      { "#stream": "stream", "#dead-letters": "dead-letters" }[location.hash] ||
-      "overview";
+    const pages = {
+      overview: [
+        "Message activity",
+        "See handler throughput, active work and recent failures.",
+      ],
+      stream: [
+        "Live flow",
+        "Follow one request across publishers and handlers.",
+      ],
+      "dead-letters": [
+        "Dead letters",
+        "Inspect failed deliveries and replay one message at a time.",
+      ],
+      interruptions: [
+        "Interruptions",
+        "Review unfinished deliveries after workers lost their leases.",
+      ],
+      audit: [
+        "Audit log",
+        "Check who acted on a delivery and which change committed.",
+      ],
+    };
+    const next = location.hash.slice(1);
+    tab = Object.hasOwn(pages, next) ? next : "overview";
+    resetRecords(true);
     for (const link of document.querySelectorAll("nav a")) {
       if (link.hash === "#" + tab) link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
     }
-    const stream = tab === "stream",
-      overview = tab === "overview";
-    $("overview").hidden = !overview;
-    $("ops").hidden = overview;
-    $("opTitle").textContent = stream ? "Live flow" : "Dead letters";
-    $("opHint").textContent = stream
-      ? "Follow one request across publishers and handlers."
-      : "Inspect failed deliveries and replay one message at a time.";
+    $("opTitle").textContent = pages[tab][0];
+    $("opHint").textContent = pages[tab][1];
     if (invalidLink)
       $("opHint").textContent =
         "This link has an invalid request ID. Choose a recent request or enter its ID in Live flow.";
-    showAccess();
     message("");
     $("clock").textContent = "Waiting for data";
-    if (overview || token) status("Connecting");
-    else $("clock").textContent = "Operations token required";
+    status("Connecting");
+    showAccess();
     $("toast").hidden = true;
     window.scrollTo(0, 0);
     refresh(true);
@@ -1325,6 +1838,7 @@
   window.addEventListener("hashchange", navigate);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) cancelRead();
+    else if (expires && Date.now() >= expires) expireSession();
     else if (!paused) refresh();
   });
   document.addEventListener("keydown", (event) => {
@@ -1350,15 +1864,19 @@
     } else if (event.key === "/") {
       event.preventDefault();
       const target =
-        tab === "overview"
-          ? "query"
-          : !token
-            ? "token"
-            : tab === "stream"
-              ? "eventSearch"
-              : !$("lookup").hidden
-                ? "lookupValue"
-                : "topic";
+        login && !token
+          ? "signin"
+          : tab === "overview"
+            ? "query"
+            : !token
+              ? "token"
+              : recordView()
+                ? "recordTopic"
+                : tab === "stream"
+                  ? "eventSearch"
+                  : !$("lookup").hidden
+                    ? "lookupValue"
+                    : "topic";
       $(target).focus();
     }
   });

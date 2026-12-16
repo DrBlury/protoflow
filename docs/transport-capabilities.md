@@ -38,7 +38,7 @@ These are the values returned by [the public API](../libapi.go). [The documentat
 | sqlite | yes | yes | yes | yes | yes | no | no | yes | no |
 <!-- end transport flags -->
 
-**Ordering.** A positive flag may apply only within a partition, stream or specific queue configuration. Retries and concurrent workers can change completion order. If two independent services must each process a PostgreSQL event, publish to two separate topics. Workers on the same topic compete.
+**Ordering.** A positive flag may apply only within a partition, stream or specific queue configuration. Retries and concurrent workers can change completion order. Use [named PostgreSQL subscriptions](workflows.md) or publish to separate topics for independent delivery. Workers on the same physical queue compete.
 
 **Delay.** Check [the implemented paths](roadmap-delayed-delivery.md#current-status) before using a deadline. The registry includes broker features. For example, the AWS and RabbitMQ entries report support, but the generic CloudEvents delay metadata alone does not establish a delivery time on those adapters.
 

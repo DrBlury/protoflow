@@ -113,21 +113,35 @@ func (cfg handlerRegistration) destinations() []string {
 	return nil
 }
 
+func (s *Service) routedSubscription(sub *subscription) bool {
+	return sub.routed || s.sourceTopic(sub.topic) != sub.topic
+}
+
+func (s *Service) routeInputs(cfg handlerRegistration) []string {
+	inputs := []string{cfg.ConsumeQueue}
+	if cfg.routes != nil {
+		inputs = slices.Clone(cfg.routes.Inputs)
+	}
+	for i := range inputs {
+		inputs[i] = s.sourceTopic(inputs[i])
+	}
+	return inputs
+}
+
 // Check every destination against all previously declared paths while the
 // lifecycle lock is held. An old single-topic registration may complete a
 // routed cycle. Preserve the legacy behavior of entirely single-topic graphs.
 func (s *Service) checkRouteCycle(cfg handlerRegistration) error {
 	outputs := cfg.destinations()
-	if len(outputs) == 0 || cfg.routes == nil && !slices.ContainsFunc(s.subscriptions, func(sub *subscription) bool { return sub.routed }) {
+	routed := cfg.routes != nil || s.sourceTopic(cfg.ConsumeQueue) != cfg.ConsumeQueue
+	if len(outputs) == 0 || !routed && !slices.ContainsFunc(s.subscriptions, s.routedSubscription) {
 		return nil
 	}
-	inputs := []string{cfg.ConsumeQueue}
-	if cfg.routes != nil {
-		inputs = cfg.routes.Inputs
-	}
+	inputs := s.routeInputs(cfg)
 	graph := make(map[string][]*subscription)
 	for _, sub := range s.subscriptions {
-		graph[sub.topic] = append(graph[sub.topic], sub)
+		key := s.sourceTopic(sub.topic)
+		graph[key] = append(graph[key], sub)
 	}
 	type step struct {
 		topic  string
@@ -135,7 +149,7 @@ func (s *Service) checkRouteCycle(cfg handlerRegistration) error {
 	}
 	queue := make([]step, 0, len(outputs))
 	for _, topic := range outputs {
-		queue = append(queue, step{topic, cfg.routes != nil})
+		queue = append(queue, step{topic, routed})
 	}
 	seen := map[step]bool{}
 	for i := 0; i < len(queue); i++ {
@@ -149,7 +163,7 @@ func (s *Service) checkRouteCycle(cfg handlerRegistration) error {
 		}
 		for _, sub := range graph[at.topic] {
 			for _, destination := range sub.outputs {
-				queue = append(queue, step{destination, at.routed || sub.routed})
+				queue = append(queue, step{destination, at.routed || s.routedSubscription(sub)})
 			}
 		}
 	}

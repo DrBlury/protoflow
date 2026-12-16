@@ -10,6 +10,7 @@ import (
 	"html"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -40,6 +41,23 @@ type Guide struct {
 	FirstMessage string // how to generate a first observation
 	ReadAccess   string // where to find read credentials
 	ReplayAccess string // what a replay operator needs for this service
+	ExtraLink    Link   // optional same-origin tool shown after a successful operations read
+}
+
+// Link points to a public page shell on the same origin. Authenticate every
+// request for data on that page independently. Credentials never cross links.
+type Link struct {
+	Path string // root-relative path without a query, fragment or escaped segments
+	Name string // short public label
+}
+
+var pagePath = regexp.MustCompile(`^/[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9][A-Za-z0-9_-]*)*$`)
+
+func (l Link) markup() string {
+	if len(l.Path) > 256 || !pagePath.MatchString(l.Path) || len(l.Name) > 64 || strings.TrimSpace(l.Name) == "" {
+		return ""
+	}
+	return `<a id="extraLink" href="` + l.Path + `" hidden>` + html.EscapeString(l.Name) + ` →</a>`
 }
 
 // WithGuide is ForService with application-specific onboarding. Empty fields
@@ -56,6 +74,7 @@ func WithGuide(name string, guide Guide) http.Handler {
 	}
 	body := strings.NewReplacer(
 		"@@name@@", html.EscapeString(name),
+		"@@link@@", guide.ExtraLink.markup(),
 		"@@first@@", text(guide.FirstMessage, "Publish a message to an input topic shown in Overview. Watch the handler count change when it runs."),
 		"@@read@@", text(guide.ReadAccess, "Ask the service owner for an operations read token. A read token lets you inspect activity without replaying messages."),
 		"@@replay@@", text(guide.ReplayAccess, "To replay a failed delivery, ask the service owner for operator access. A read token cannot move messages."),

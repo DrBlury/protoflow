@@ -17,6 +17,8 @@ type Claim struct {
 	ID         int64
 	Until      time.Time
 	RetryCount int
+	// Generation is stable across renewals on transports with commit fencing.
+	Generation int64
 }
 
 type Result int

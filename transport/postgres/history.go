@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/lib/pq"
 )
 
 // Activity is metadata only. Never persist message bodies, raw errors or
@@ -24,21 +26,12 @@ type Activity struct {
 // gaps and concurrent commits mean this is a rolling window, not an audit log.
 const ActivityWindow = 65536
 
-// EnableHistory creates an indexed, shared window in the queue's schema.
+// EnableHistory validates access to the rolling metadata window.
+// The queue migrations create the table before the transport is returned.
 func (t *Transport) EnableHistory(ctx context.Context) error {
-	// #nosec G201 -- newTransport validates the identifier.
-	return t.install(ctx, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s.activity (
-  id BIGSERIAL PRIMARY KEY,
-  at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-  kind VARCHAR(32) NOT NULL,
-  instance VARCHAR(256) NOT NULL,
-  handler VARCHAR(256) NOT NULL,
-  topic VARCHAR(256) NOT NULL,
-  message_id VARCHAR(256) NOT NULL,
-  correlation_id VARCHAR(256) NOT NULL,
-  duration_ms DOUBLE PRECISION NOT NULL
- );
- CREATE INDEX IF NOT EXISTS idx_activity_request ON %[1]s.activity(correlation_id,id)`, t.config.SchemaName))
+	// #nosec G201 -- schema identifier validated by newTransport.
+	_, err := t.db.ExecContext(ctx, fmt.Sprintf("SELECT id FROM %s.activity LIMIT 0", t.config.SchemaName))
+	return err
 }
 
 // RecordActivity commits together with the delivery if called in a transaction.
@@ -67,13 +60,33 @@ func (t *Transport) RecordActivity(ctx context.Context, a Activity) error {
 
 // RecentActivity applies the exact correlation filter before the page limit.
 func (t *Transport) RecentActivity(ctx context.Context, limit int, correlation string) ([]Activity, error) {
+	return t.recentActivity(ctx, limit, correlation, nil)
+}
+
+// RecentActivityForTopics filters the shared window before paging. An empty
+// or nil allowlist always returns zero observations.
+func (t *Transport) RecentActivityForTopics(ctx context.Context, limit int, correlation string, topics []string) ([]Activity, error) {
+	if len(topics) == 0 {
+		return []Activity{}, nil
+	}
+	return t.recentActivity(ctx, limit, correlation, topics)
+}
+
+func (t *Transport) recentActivity(ctx context.Context, limit int, correlation string, topics []string) ([]Activity, error) {
 	if limit < 1 || limit > 512 {
 		return nil, fmt.Errorf("postgres: history limit must be 1 through 512")
 	}
 	args := []any{limit}
 	// #nosec G201 -- newTransport validates the identifier.
 	q := fmt.Sprintf("SELECT id,at,kind,handler,topic,message_id,correlation_id,duration_ms,instance FROM %s.activity", t.config.SchemaName)
-	if correlation != "" {
+	if topics != nil {
+		args = append(args, pq.Array(topics))
+		q += " WHERE topic=ANY($2)"
+		if correlation != "" {
+			args = append(args, correlation)
+			q += " AND correlation_id=$3"
+		}
+	} else if correlation != "" {
 		args = append(args, correlation)
 		q += " WHERE correlation_id=$2"
 	}

@@ -16,6 +16,7 @@ import (
 
 	loggingpkg "github.com/drblury/protoflow/internal/runtime/logging"
 	"github.com/drblury/protoflow/transport"
+	"github.com/drblury/protoflow/transport/postgres"
 )
 
 func (s *Service) registerOperations(port int) {
@@ -24,6 +25,12 @@ func (s *Service) registerOperations(port int) {
 	s.RegisterHTTPHandler(port, "/api/dlq", ops.protect(http.MethodGet, s.serveDeadLetters))
 	s.RegisterHTTPHandler(port, "/api/dlq/summary", ops.protect(http.MethodGet, s.serveDLQSummary))
 	s.RegisterHTTPHandler(port, "/api/dlq/{id}/replay", ops.protect(http.MethodPost, s.serveReplay))
+	if ops.audit != nil {
+		s.RegisterHTTPHandler(port, "/api/audit", ops.protect(http.MethodGet, s.serveAudit))
+	}
+	if ops.oidc != nil {
+		s.registerOperatorLogin(port)
+	}
 }
 
 // The public handler summary's CORS allowlist never grants operations access.
@@ -49,21 +56,27 @@ func (o *operations) protect(method string, next func(http.ResponseWriter, *http
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
-		authorized, canReplay := o.access(token)
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		identity, status := o.authenticate(r.WithContext(ctx))
 		switch {
-		case len(r.Header.Values("Authorization")) != 1 || !strings.EqualFold(scheme, "Bearer") || !authorized:
-			w.Header().Set("WWW-Authenticate", `Bearer realm="protoflow-operations"`)
-			operationError(w, http.StatusUnauthorized)
+		case status != http.StatusOK:
+			if status == http.StatusUnauthorized && o.tokens {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="protoflow-operations"`)
+			}
+			operationError(w, status)
 		case !sameOriginRequest(r):
 			operationError(w, http.StatusForbidden)
 		case r.Method != method:
 			w.Header().Set("Allow", method)
 			operationError(w, http.StatusMethodNotAllowed)
 		default:
-			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-			defer cancel()
-			next(w, r.WithContext(ctx), canReplay)
+			if !identity.token {
+				w.Header().Set(operatorBinding, identity.binding)
+				w.Header().Set("X-Protoflow-TTL", strconv.Itoa(int(time.Until(identity.expires)/time.Second)))
+			}
+			ctx = context.WithValue(ctx, operationsKey{}, identity)
+			next(w, r.WithContext(ctx), identity.allowWrites())
 		}
 	}
 }
@@ -130,7 +143,7 @@ func (s *Service) serveEvents(w http.ResponseWriter, r *http.Request, canReplay 
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
 		var err error
-		items, err = s.operations.history.RecentActivity(ctx, limit, correlation)
+		items, err = s.operations.sharedEvents(ctx, limit, correlation)
 		if err != nil {
 			operationError(w, http.StatusServiceUnavailable)
 			return
@@ -151,7 +164,9 @@ func (s *Service) serveEvents(w http.ResponseWriter, r *http.Request, canReplay 
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"dlq_summary": summary, "dlq_review": review, "dlq_search": search,
 		"items": items, "capacity": traceCapacity, "shared": shared,
-		"dlq_supported": s.operations.dlq != nil, "dlq_topics": s.dlqTopics(),
+		"dlq_supported": s.operations.dlq != nil, "dlq_topics": operationTopics(r.Context(), s.dlqTopics()),
+		"replay_topics": s.writableTopics(r.Context()), "audit": s.operations.audit != nil,
+		"interruptions": s.queue != nil, "identity": s.operations.publicIdentity(r.Context()),
 		"can_replay": canReplay && s.operations.dlq != nil,
 	})
 }
@@ -183,7 +198,7 @@ func (s *Service) serveDLQSummary(w http.ResponseWriter, r *http.Request, _ bool
 		operationError(w, http.StatusNotImplemented)
 		return
 	}
-	topics := s.dlqTopics()
+	topics := operationTopics(r.Context(), s.dlqTopics())
 	var counts map[string]int64
 	var err error
 	if len(q) == 0 {
@@ -269,6 +284,10 @@ func (s *Service) serveDeadLetters(w http.ResponseWriter, r *http.Request, _ boo
 		return
 	}
 	topic := q.Get("topic")
+	if topic != "" && !operationReadable(r.Context(), topic) {
+		operationError(w, http.StatusNotFound)
+		return
+	}
 	if status := s.dlqTopicStatus(topic); status != http.StatusOK {
 		operationError(w, status)
 		return
@@ -317,15 +336,18 @@ func (s *Service) serveReplay(w http.ResponseWriter, r *http.Request, canReplay 
 		topic = ""
 	}
 	if !ok || err != nil || id < 1 || strconv.FormatInt(id, 10) != raw {
-		raw, status = "", http.StatusBadRequest
+		raw, id, status = "", 0, http.StatusBadRequest
 	}
 	if !validRevision(revision) {
 		status = http.StatusBadRequest
 	}
-	if !canReplay {
+	decision, valid := s.operationAudit(r, "replay", topic, id, revision)
+	if !canReplay || q.Get("topic") != "" && !operationWritable(r.Context(), q.Get("topic")) {
 		status = http.StatusForbidden
+	} else if !valid && status == http.StatusOK {
+		status = http.StatusBadRequest
 	} else if status == http.StatusOK {
-		status = s.replay(r.Context(), topic, id, revision)
+		status = s.replay(r.Context(), topic, id, revision, decision)
 	}
 	result := http.StatusText(status)
 	if status == http.StatusOK {
@@ -333,20 +355,23 @@ func (s *Service) serveReplay(w http.ResponseWriter, r *http.Request, canReplay 
 	}
 	s.Logger.Info("Dead-letter replay", loggingpkg.LogFields{"topic": topic, "queue_id": raw, "result": result})
 	if status != http.StatusOK {
+		s.auditFailure(r.Context(), decision, status)
 		operationError(w, status)
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]string{"id": raw, "topic": topic, "state": result})
 }
 
-func (s *Service) replay(ctx context.Context, topic string, id int64, revision string) int {
+func (s *Service) replay(ctx context.Context, topic string, id int64, revision string, decision postgres.OperationAudit) int {
 	if s.Ready(ctx) != nil {
 		return http.StatusServiceUnavailable
 	}
 	started := time.Now()
 	var entry transport.DeadLetter
 	var err error
-	if revision != "" {
+	if s.operations.audit != nil {
+		entry, err = s.operations.audit.ReplayAuditedDeadLetter(ctx, decision)
+	} else if revision != "" {
 		reviewer, ok := s.operations.dlq.(transport.DLQReview)
 		if !ok {
 			return http.StatusNotImplemented

@@ -42,9 +42,9 @@ go run ./examples/operations
 
 [![One live request has three message IDs. The label keeps its ID through failure, replay and processing.](assets/parcel-trace.png)](docs/operations.md)
 
-[Find a failed delivery](docs/operations.md#find-one-delivery) by request, message or exact queue ID. One search checks every input registered on the shared SQL transport, even after a process restart clears Live flow. Export the selected page of metadata for a teammate. Replay checks one reviewed row inside the database transaction.
+[Find a failed delivery](docs/operations.md#find-one-delivery) by request, message or exact queue ID. One search checks the SQL inputs your role can read. A process restart leaves SQL dead letters available. Export the selected page of metadata for a teammate. Replay checks one reviewed row inside the database transaction.
 
-The [console](docs/operations.md#enable-the-console) is optional. Its public summary shows handler statistics. Traces require a separate read or replay credential. The default window holds **512 completions per process**. Payloads and raw errors stay out of the feed. A restart clears the in-memory history. Queue review and replay use native SQLite or PostgreSQL **message transports**.
+The optional [console](docs/operations.md#enable-the-console) supports separate read and replay credentials. Transactional PostgreSQL services can use [individual sign-in, topic permissions and audit](docs/operations-access.md). Live flow keeps 512 completions in memory by default. With PostgreSQL activity enabled, it reads a shared window across replicas. The feed excludes payloads and raw errors. Queue review and replay use native SQLite or PostgreSQL message transports.
 
 ## Route several topics
 
@@ -71,12 +71,14 @@ func registerOrders(svc *protoflow.Service) error {
 }
 ```
 
-Either input invokes the same handler independently. Each result goes to every destination in declaration order. By default a failure can leave one destination with a copy while another has none. On retry, deduplicate effects using `protoflow.MetadataKeyRouteID` and a domain key for the business operation. The [routing guide](docs/handlers/routing.md) covers all four formats, cycles and partial publication.
+Either input invokes the same handler independently. Each result goes to every destination in declaration order. Outside transactional PostgreSQL a failure can leave one destination with a copy while another has none. On retry, deduplicate effects using `protoflow.MetadataKeyRouteID` and a domain key for the business operation. The [routing guide](docs/handlers/routing.md) covers all four formats, cycles and partial publication.
 
 | Question | Where to verify |
 | --- | --- |
 | Does each destination get an independent delivery? | [Public routing tests](lib_routes_test.go) |
 | What if a later publish fails? | [Partial publication tests](internal/runtime/routes_test.go) |
+| Can audit proceed while billing is paused? | [Independent PostgreSQL subscriptions](internal/runtime/named_subscriptions_test.go) |
+| What if a deadline and the last reply race? | [Transactional joins and timers](transport/postgres/workflow_test.go) |
 | Can two operators replay the same row? | [SQLite and PostgreSQL race tests](internal/runtime/operations_sql_test.go) |
 | What happens when processing exceeds a lease? | [Worker renewal and the rolling upgrade sequence](docs/operations.md#slow-workers-and-restarts) |
 
@@ -89,6 +91,10 @@ With [PostgreSQL transactions](docs/transactional-workers.md) enabled, the worke
 | Kill a process immediately before or after commit | [Two competing replacements and one balance change](internal/runtime/transactional_test.go) |
 | Pause a client with unfinished writes | [PostgreSQL releases the lock and rejects the stale commit](transport/postgres/timeouts_test.go) |
 | Concurrent requests and a failure on the second output | [PostgreSQL transaction tests](transport/postgres/work_test.go) |
+| Kill a worker while a deadline fires | [One terminal result before and after the commit boundary](internal/runtime/workflow_test.go) |
+| Lose an operator's HTTP response | [Atomic queue change and actor record](internal/runtime/operations_crash_test.go) |
+
+For a service with several teams, [give each consumer its own subscription](docs/workflows.md), [hold repeatedly interrupted work for review](docs/interrupted-deliveries.md), and [check migrations before a rollout](docs/postgres-upgrades.md).
 
 ## Connect an HTTP API
 

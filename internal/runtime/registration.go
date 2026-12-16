@@ -21,6 +21,7 @@ type handlerRegistration struct {
 	consumeMessageType  proto.Message
 	checkInput          func([]byte) error
 	skipProtoValidation bool
+	workflowClock       bool
 	routes              *Routes
 	cloud               *CloudEventsHandlerRegistration
 }
@@ -71,6 +72,9 @@ func (s *Service) registerHandler(cfg handlerRegistration) error {
 	}
 	if cfg.ConsumeQueue == "" {
 		return errspkg.ErrConsumeQueueRequired
+	}
+	if err := s.checkSubscriptionInputs(cfg); err != nil {
+		return err
 	}
 	if err := s.bindTransport(&cfg); err != nil {
 		return err
@@ -146,7 +150,8 @@ func (s *Service) addHandler(cfg handlerRegistration) error {
 		if s.inputChecks == nil {
 			s.inputChecks = make(map[string][]func([]byte) error)
 		}
-		s.inputChecks[cfg.ConsumeQueue] = append(s.inputChecks[cfg.ConsumeQueue], cfg.checkInput)
+		topic := s.sourceTopic(cfg.ConsumeQueue)
+		s.inputChecks[topic] = append(s.inputChecks[topic], cfg.checkInput)
 	}
 	s.handlers = append(s.handlers, info)
 

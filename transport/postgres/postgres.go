@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ThreeDotsLabs/watermill"
@@ -49,6 +50,10 @@ func Build(ctx context.Context, cfg transport.Config, logger watermill.LoggerAda
 		MaxOpenConns:     size,
 	}
 
+	if opt, ok := cfg.(interface{ GetPostgresRequireSchema() bool }); ok {
+		config.RequireSchema = opt.GetPostgresRequireSchema()
+	}
+
 	maxDeliver, err := transport.SQLDeliveryLimit(cfg)
 	if err != nil {
 		return transport.Transport{}, err
@@ -81,6 +86,8 @@ type Config struct {
 	LockTimeout time.Duration
 	// SchemaName is the schema to use for tables. Defaults to "protoflow".
 	SchemaName string
+	// RequireSchema disables automatic migrations. Check the installed version on startup.
+	RequireSchema bool
 	// MaxOpenConns sets the maximum number of open connections to the database.
 	MaxOpenConns int
 	// MaxIdleConns sets the maximum number of idle connections.
@@ -118,14 +125,15 @@ type Transport struct {
 	subscriptions map[string]chan *message.Message
 	subMu         sync.RWMutex
 
-	closed     bool
-	closedMu   sync.RWMutex
-	closedChan chan struct{}
-	slots      chan struct{}
-	intake     sync.Mutex
-	draining   chan struct{}
-	inFlight   int
-	wg         sync.WaitGroup
+	closed            bool
+	closedMu          sync.RWMutex
+	closedChan        chan struct{}
+	slots             chan struct{}
+	interruptionLimit atomic.Int64
+	intake            sync.Mutex
+	draining          chan struct{}
+	inFlight          int
+	wg                sync.WaitGroup
 }
 
 // A schema is interpolated as an unquoted SQL identifier, never as a value.
@@ -183,49 +191,6 @@ func newTransport(parent context.Context, cfg Config, logger watermill.LoggerAda
 	return t, nil
 }
 
-func (t *Transport) initSchema(ctx context.Context) error {
-	// #nosec G201 -- newTransport validates the identifier.
-	schema := fmt.Sprintf(`
-	CREATE SCHEMA IF NOT EXISTS %[1]s;
- CREATE TABLE IF NOT EXISTS %[1]s.messages (
-		id BIGSERIAL PRIMARY KEY,
-		uuid TEXT NOT NULL UNIQUE,
-		topic TEXT NOT NULL,
-		payload BYTEA NOT NULL,
-		metadata JSONB DEFAULT '{}',
-		created_at TIMESTAMPTZ DEFAULT NOW(),
-		available_at TIMESTAMPTZ DEFAULT NOW(),
-		locked_until TIMESTAMPTZ,
-		retry_count INTEGER DEFAULT 0,
-		status TEXT DEFAULT 'pending'
-	);
-
-	CREATE INDEX IF NOT EXISTS idx_messages_ready
-		ON %[1]s.messages(topic, available_at, id)
-		WHERE status = 'pending';
-
-	CREATE INDEX IF NOT EXISTS idx_messages_uuid ON %[1]s.messages(uuid);
-	CREATE INDEX IF NOT EXISTS idx_messages_locked_until ON %[1]s.messages(locked_until)
-		WHERE locked_until IS NOT NULL;
-
-	CREATE TABLE IF NOT EXISTS %[1]s.dead_letter_queue (
-		id BIGSERIAL PRIMARY KEY,
-		uuid TEXT NOT NULL,
-		original_topic TEXT NOT NULL,
-		payload BYTEA NOT NULL,
-		metadata JSONB DEFAULT '{}',
-		error_message TEXT,
-		failed_at TIMESTAMPTZ DEFAULT NOW(),
-		retry_count INTEGER DEFAULT 0
-	);
-
-	CREATE INDEX IF NOT EXISTS idx_dlq_topic ON %[1]s.dead_letter_queue(original_topic);
-	CREATE INDEX IF NOT EXISTS idx_dlq_failed_at ON %[1]s.dead_letter_queue(failed_at);
-	`, t.config.SchemaName)
-
-	return t.install(ctx, schema)
-}
-
 // Publish publishes messages to the specified topic.
 func (t *Transport) Publish(topic string, messages ...*message.Message) error {
 	t.closedMu.RLock()
@@ -239,6 +204,22 @@ func (t *Transport) Publish(topic string, messages ...*message.Message) error {
 }
 
 func (t *Transport) enqueue(ctx context.Context, tx *sql.Tx, topic string, messages []*message.Message) error {
+	if len(messages) == 0 {
+		return nil
+	}
+	targets, err := t.targets(ctx, tx, topic)
+	if err != nil {
+		return err
+	}
+	for _, d := range targets {
+		if err = t.enqueueTarget(ctx, tx, topic, d, messages); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *Transport) enqueueTarget(ctx context.Context, tx *sql.Tx, topic string, d destination, messages []*message.Message) error {
 	// #nosec G201 -- newTransport validates the schema. Use RETURNING to detect suppressed inserts.
 	stmt := fmt.Sprintf(`
   INSERT INTO %s.messages (uuid, topic, payload, metadata, available_at)
@@ -249,6 +230,7 @@ func (t *Transport) enqueue(ctx context.Context, tx *sql.Tx, topic string, messa
 		if msg == nil || msg.UUID == "" {
 			return fmt.Errorf("postgres: publication needs a stable message ID")
 		}
+		msg = d.delivery(topic, msg)
 		metadata, err := json.Marshal(msg.Metadata)
 		if err != nil {
 			return fmt.Errorf("failed to marshal metadata: %w", err)
@@ -269,7 +251,7 @@ func (t *Transport) enqueue(ctx context.Context, tx *sql.Tx, topic string, messa
 		}
 
 		var id int64
-		err = tx.QueryRowContext(ctx, stmt, msg.UUID, topic, msg.Payload, metadata, delayMicros).Scan(&id)
+		err = tx.QueryRowContext(ctx, stmt, msg.UUID, d.queue, msg.Payload, metadata, delayMicros).Scan(&id)
 		if err != nil {
 			return fmt.Errorf("failed to insert message: %w", err)
 		}
@@ -289,6 +271,9 @@ func (t *Transport) Subscribe(ctx context.Context, topic string) (<-chan *messag
 	// WaitGroup before the poller has been added.
 	defer t.closedMu.RUnlock()
 
+	if err := t.validateInput(ctx, topic); err != nil {
+		return nil, err
+	}
 	msgChan := make(chan *message.Message)
 
 	t.subMu.Lock()
@@ -326,30 +311,39 @@ func (t *Transport) pollMessages(ctx context.Context, topic string, msgChan chan
 }
 
 func (t *Transport) fetchAndLockMessage(ctx context.Context, topic string) (lease.Claim, *message.Message, error) {
-	// Use the database clock across replicas and keep the exact returned
-	// timestamp. PostgreSQL stores microseconds, not Go's nanoseconds.
-	// #nosec G201 -- New validates the schema identifier.
+	// Use the database clock across replicas. The generation stays fixed
+	// during renewals and fences the inbox commit if another owner takes over.
+	// #nosec G201 -- newTransport validates the schema identifier.
 	query := fmt.Sprintf(`
-		UPDATE %[1]s.messages
-		SET locked_until = statement_timestamp() + $1 * INTERVAL '1 microsecond'
-		WHERE id = (
-			SELECT id FROM %[1]s.messages
-			WHERE topic = $2 AND status = 'pending'
-			AND available_at <= statement_timestamp()
-			AND (locked_until IS NULL OR locked_until < statement_timestamp())
-			ORDER BY available_at, id
-			FOR UPDATE SKIP LOCKED
-			LIMIT 1
-		)
-		RETURNING id, locked_until, coalesce(retry_count,0), uuid, payload, metadata
-	`, t.config.SchemaName)
+  UPDATE %[1]s.messages SET `+recordExpiry+`,
+   claim_generation = claim_generation+1,
+   locked_until = statement_timestamp() + $1 * INTERVAL '1 microsecond'
+  WHERE id = (
+   SELECT id FROM %[1]s.messages
+   WHERE topic = $2 AND status = 'pending'
+   AND available_at <= statement_timestamp()
+   AND (locked_until IS NULL OR locked_until < statement_timestamp())
+   ORDER BY available_at, id
+   FOR UPDATE SKIP LOCKED
+   LIMIT 1
+  )
+  RETURNING id, locked_until, coalesce(retry_count,0), uuid, payload, metadata,
+   claim_generation,consecutive_interruptions,hold_requested
+ `, t.config.SchemaName)
 	var claim lease.Claim
 	var uuid string
 	var payload, metadata []byte
+	var consecutive int64
+	var requested bool
 	err := t.db.QueryRowContext(ctx, query, max(1, t.config.LockTimeout.Microseconds()), topic).
-		Scan(&claim.ID, &claim.Until, &claim.RetryCount, &uuid, &payload, &metadata)
+		Scan(&claim.ID, &claim.Until, &claim.RetryCount, &uuid, &payload, &metadata, &claim.Generation, &consecutive, &requested)
 	if err != nil {
 		return claim, nil, err
+	}
+	if n := t.interruptionLimit.Load(); requested || (n > 0 && consecutive >= n) {
+		if err := t.checkHold(ctx, claim, topic, uuid, payload); err != nil {
+			return claim, nil, err
+		}
 	}
 	msg := message.NewMessage(uuid, payload)
 	if len(metadata) > 0 {
@@ -367,7 +361,11 @@ func (t *Transport) processAvailableMessages(ctx context.Context, topic string, 
 	defer t.leave()
 	claim, msg, err := t.fetchAndLockMessage(ctx, topic)
 	if err == nil {
+		ctx = context.WithValue(ctx, claimKey{}, ownerClaim{transport: t, id: claim.ID, generation: claim.Generation})
 		err = claim.Deliver(ctx, t.closedChan, msgChan, msg, t.config.LockTimeout, t.renew, t.finish)
+	}
+	if err == errHeld {
+		return true
 	}
 	if err != nil && err != sql.ErrNoRows && ctx.Err() == nil && t.logger != nil {
 		t.logger.Error("PostgreSQL delivery failed", err, nil)
@@ -396,7 +394,7 @@ func (t *Transport) finish(ctx context.Context, claim lease.Claim, result lease.
 	case claim.RetryCount >= t.config.MaxRetries:
 		return t.moveToDLQ(ctx, claim)
 	default:
-		query = `UPDATE %s.messages SET retry_count = retry_count + 1, locked_until = NULL,
+		query = `UPDATE %s.messages SET retry_count = retry_count + 1, locked_until = NULL, consecutive_interruptions = 0,
 			available_at = statement_timestamp() + $3 * INTERVAL '1 second'
 			WHERE id = $1 AND locked_until = $2`
 		args = append(args, 1<<claim.RetryCount)
@@ -614,8 +612,8 @@ func (t *Transport) CleanupExpiredLocks() (int64, error) {
 	// #nosec G201 - schema name is validated/sanitized via withDefaults()
 	query := fmt.Sprintf(`
 		UPDATE %s.messages
-		SET locked_until = NULL
-		WHERE locked_until IS NOT NULL AND locked_until < NOW()
+		SET `+recordExpiry+`, locked_until = NULL
+  WHERE status='pending' AND locked_until IS NOT NULL AND locked_until < statement_timestamp()
 	`, t.config.SchemaName)
 	result, err := t.db.Exec(query)
 	if err != nil {

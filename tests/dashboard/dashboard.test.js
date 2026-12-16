@@ -4,12 +4,12 @@ import { once } from "node:events";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, mkdir, rm, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { tmpdir, userInfo } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
-import { chromium, firefox, webkit } from "playwright";
+import { canLaunchWebKit, launchBrowser } from "./launch.js";
 
 const project = fileURLToPath(new URL("../../", import.meta.url));
 const options = (process.env.PROTOFLOW_BROWSERS || "chromium").split(",");
@@ -551,20 +551,6 @@ async function visit(t, browser, binary, name, width, scheme) {
   assert.equal(protectedReads, before);
   assert.deepEqual(errors, []);
 }
-function canLaunchWebKit() {
-  if (process.platform !== "darwin") return true;
-  if (process.env.CFFIXED_USER_HOME || process.env.HOME !== userInfo().homedir)
-    return false;
-  try {
-    return !!execFileSync(
-      "/usr/bin/security",
-      ["default-keychain", "-d", "user"],
-      { encoding: "utf8" },
-    ).trim();
-  } catch {
-    return false;
-  }
-}
 test(
   "Parcel dashboard with SQLite redelivery",
   { timeout: 300000 },
@@ -586,17 +572,7 @@ test(
           t.skip("WebKit requires the user's normal home and default keychain");
           return;
         }
-        // In the Linux GitHub container /github/home belongs to the runner,
-        // which prevents Firefox starting under the container account.
-        const launch = {};
-        if (
-          name === "firefox" &&
-          process.platform === "linux" &&
-          process.env.GITHUB_ACTIONS
-        ) {
-          launch.env = { ...process.env, HOME: userInfo().homedir };
-        }
-        const engine = await { chromium, firefox, webkit }[name].launch(launch);
+        const engine = await launchBrowser(name);
         try {
           for (const [width, scheme] of [
             [1280, "light"],

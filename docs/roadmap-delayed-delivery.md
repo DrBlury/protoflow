@@ -44,6 +44,8 @@ Both metadata values are produced by the CloudEvents conversion for a positive w
 
 ## PostgreSQL
 
+For [cancellable deadlines, repeated timers or waiting for several replies](workflows.md), register the PostgreSQL workflow clock. Directly delayed messages below have no schedule revision or cancellation handle.
+
 To inspect the default schema without returning payloads, use a read-only connection with the appropriate grants.
 
 ```sql

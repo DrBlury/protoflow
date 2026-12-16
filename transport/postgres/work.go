@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/ThreeDotsLabs/watermill/message"
 )
@@ -45,6 +46,9 @@ type transactionKey struct{}
 type work struct {
 	owner *Transport
 	tx    *sql.Tx
+	// Keep the first enqueue failure even when a caller accidentally ignores
+	// its result. A trigger can skip a row without aborting the transaction.
+	failed atomic.Pointer[error]
 }
 
 // Tx returns the current PostgreSQL transaction inside a transactional handler
@@ -84,35 +88,10 @@ func (t *Transport) OpenInboxWithTimeouts(ctx context.Context, limits Transactio
 		return nil, errors.New("postgres: transactional work requires at least three open connections")
 	}
 
-	// #nosec G201 -- newTransport validates the identifier.
-	ddl := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %[1]s.inbox (
-  identity_hash BYTEA PRIMARY KEY,
-  input_hash BYTEA NOT NULL,
-  result BYTEA,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT statement_timestamp()
- );
- CREATE INDEX IF NOT EXISTS idx_inbox_created ON %[1]s.inbox(created_at)`, t.config.SchemaName)
-	if err := t.install(ctx, ddl); err != nil {
-		return nil, fmt.Errorf("postgres: initialize inbox: %w", err)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return &Inbox{queue: t, limits: limits}, nil
-}
-
-// Serialize concurrent first starts. IF NOT EXISTS alone can race during
-// PostgreSQL catalog insertion. Release the advisory lock on commit or rollback.
-func (t *Transport) install(ctx context.Context, ddl string) error {
-	tx, err := BeginWrite(ctx, t.db, sql.LevelDefault)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(713611904,hashtext(lower($1)))", t.config.SchemaName); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, ddl); err != nil {
-		return err
-	}
-	return tx.Commit()
 }
 
 // Request returns the original successful result on a retry. The callback
@@ -132,11 +111,15 @@ func (i *Inbox) Consume(ctx context.Context, topic string, msg *message.Message,
 	return replay, err
 }
 
+func inboxID(kind, scope, key string) [sha256.Size]byte {
+	return sha256.Sum256(fmt.Appendf(nil, "%q/%q/%q", kind, scope, key))
+}
+
 func (i *Inbox) apply(ctx context.Context, kind, scope, key string, input []byte, fn func(context.Context) ([]byte, error)) ([]byte, bool, error) {
 	if scope == "" || key == "" || fn == nil {
 		return nil, false, errors.New("postgres: missing scope, key or callback")
 	}
-	id := sha256.Sum256(fmt.Appendf(nil, "%q/%q/%q", kind, scope, key))
+	id := inboxID(kind, scope, key)
 	hash := sha256.Sum256(input)
 	if kind == "delivery" {
 		ctx = context.WithValue(ctx, deliveryIdentity{}, id)
@@ -146,7 +129,10 @@ func (i *Inbox) apply(ctx context.Context, kind, scope, key string, input []byte
 	err := i.Transact(ctx, func(ctx context.Context) error {
 		tx, _ := Tx(ctx)
 		var err error
-		result, replay, err = i.record(ctx, tx, id[:], hash[:], fn)
+		result, replay, err = i.record(ctx, tx, kind, id[:], hash[:], fn)
+		if err == nil && !replay && kind == "delivery" {
+			return i.queue.fenceCommit(ctx, tx, scope, key)
+		}
 		return err
 	})
 	if err != nil {
@@ -176,19 +162,23 @@ func (i *Inbox) Transact(ctx context.Context, fn func(context.Context) error) er
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := fn(context.WithValue(ctx, transactionKey{}, &work{owner: i.queue, tx: tx})); err != nil {
+	w := &work{owner: i.queue, tx: tx}
+	if err := fn(context.WithValue(ctx, transactionKey{}, w)); err != nil {
 		return err
+	}
+	if err := w.failed.Load(); err != nil {
+		return fmt.Errorf("postgres: transaction aborted after failed operation: %w", *err)
 	}
 	return tx.Commit()
 }
 
-func (i *Inbox) record(ctx context.Context, tx SQL, id, hash []byte, fn func(context.Context) ([]byte, error)) ([]byte, bool, error) {
+func (i *Inbox) record(ctx context.Context, tx SQL, kind string, id, hash []byte, fn func(context.Context) ([]byte, error)) ([]byte, bool, error) {
 	// A competing insert waits for the winner. READ COMMITTED gives the
 	// subsequent SELECT a fresh snapshot after that transaction finishes.
 	// #nosec G201 -- validated schema, values bound below.
-	claim := fmt.Sprintf("INSERT INTO %s.inbox (identity_hash,input_hash) VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING 1", i.queue.config.SchemaName)
+	claim := fmt.Sprintf("INSERT INTO %s.inbox (identity_hash,input_hash,entry_kind) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING 1", i.queue.config.SchemaName)
 	var inserted int
-	err := tx.QueryRowContext(ctx, claim, id, hash).Scan(&inserted)
+	err := tx.QueryRowContext(ctx, claim, id, hash, kind).Scan(&inserted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return i.previous(ctx, tx, id, hash)
 	}
@@ -224,17 +214,25 @@ func (i *Inbox) previous(ctx context.Context, tx SQL, id, hash []byte) ([]byte, 
 
 // PublishContext joins the caller's inbox transaction when present. Crossing
 // transport instances would silently decouple work from the commit, so fail.
-func (t *Transport) PublishContext(ctx context.Context, topic string, msgs ...*message.Message) error {
+func (t *Transport) PublishContext(ctx context.Context, topic string, msgs ...*message.Message) (result error) {
+	w, _ := ctx.Value(transactionKey{}).(*work)
+	if w != nil {
+		defer func() {
+			if result != nil {
+				w.failed.CompareAndSwap(nil, &result)
+			}
+		}()
+	}
 	if topic == "" {
 		return errors.New("postgres: empty topic")
 	}
-	if w, ok := ctx.Value(transactionKey{}).(*work); ok {
+	if w != nil {
 		if w.owner != t {
 			return errors.New("postgres: transaction belongs to a different transport")
 		}
 		return t.enqueue(ctx, w.tx, topic, msgs)
 	}
-	tx, err := BeginWrite(ctx, t.db, sql.LevelDefault)
+	tx, err := BeginWrite(ctx, t.db, sql.LevelReadCommitted)
 	if err != nil {
 		return fmt.Errorf("postgres: open publish transaction: %w", err)
 	}

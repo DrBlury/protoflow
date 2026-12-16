@@ -70,6 +70,12 @@ type Config struct {
 	// uses the default of 10. Transactional work reserves two connections.
 	PostgresMaxOpenConns int
 
+	// PostgresRequireSchema requires pre-applied queue migrations on startup.
+	PostgresRequireSchema bool
+	// PostgresMaxInterruptions holds an uncommitted delivery after this many
+	// consecutive expired claims. Zero counts interruptions without holding.
+	PostgresMaxInterruptions int
+
 	// PostgresTimeouts applies to opt-in inbox transactions. By default
 	// PostgreSQL limits each statement and each idle period to 15 seconds.
 	PostgresTimeouts postgres.TransactionTimeouts
@@ -123,29 +129,30 @@ func (c *Config) GetPubSubSystem() string {
 	}
 	return c.PubSubSystem
 }
-func (c *Config) GetKafkaClientID() string      { return c.KafkaClientID }
-func (c *Config) GetKafkaInitialOffset() string { return c.KafkaInitialOffset }
-func (c *Config) GetKafkaBrokers() []string     { return c.KafkaBrokers }
-func (c *Config) GetKafkaConsumerGroup() string { return c.KafkaConsumerGroup }
-func (c *Config) GetRabbitMQURL() string        { return c.RabbitMQURL }
-func (c *Config) GetNATSConsumerGroup() string  { return c.NATSConsumerGroup }
-func (c *Config) GetNATSStreamName() string     { return c.NATSStreamName }
-func (c *Config) GetNATSMaxDeliver() int        { return c.NATSMaxDeliver }
-func (c *Config) GetNATSAckWait() time.Duration { return c.NATSAckWait }
-func (c *Config) GetNATSURL() string            { return c.NATSURL }
-func (c *Config) GetHTTPMaxMessageBytes() int64 { return c.HTTPMaxMessageBytes }
-func (c *Config) GetHTTPServerAddress() string  { return c.HTTPServerAddress }
-func (c *Config) GetHTTPPublisherURL() string   { return c.HTTPPublisherURL }
-func (c *Config) GetIOFile() string             { return c.IOFile }
-func (c *Config) GetSQLMaxDeliver() int         { return c.SQLMaxDeliver }
-func (c *Config) GetSQLiteFile() string         { return c.SQLiteFile }
-func (c *Config) GetPostgresMaxOpenConns() int  { return c.PostgresMaxOpenConns }
-func (c *Config) GetPostgresURL() string        { return c.PostgresURL }
-func (c *Config) GetAWSRegion() string          { return c.AWSRegion }
-func (c *Config) GetAWSAccountID() string       { return c.AWSAccountID }
-func (c *Config) GetAWSAccessKeyID() string     { return c.AWSAccessKeyID }
-func (c *Config) GetAWSSecretAccessKey() string { return c.AWSSecretAccessKey }
-func (c *Config) GetAWSEndpoint() string        { return c.AWSEndpoint }
+func (c *Config) GetKafkaClientID() string       { return c.KafkaClientID }
+func (c *Config) GetKafkaInitialOffset() string  { return c.KafkaInitialOffset }
+func (c *Config) GetKafkaBrokers() []string      { return c.KafkaBrokers }
+func (c *Config) GetKafkaConsumerGroup() string  { return c.KafkaConsumerGroup }
+func (c *Config) GetRabbitMQURL() string         { return c.RabbitMQURL }
+func (c *Config) GetNATSConsumerGroup() string   { return c.NATSConsumerGroup }
+func (c *Config) GetNATSStreamName() string      { return c.NATSStreamName }
+func (c *Config) GetNATSMaxDeliver() int         { return c.NATSMaxDeliver }
+func (c *Config) GetNATSAckWait() time.Duration  { return c.NATSAckWait }
+func (c *Config) GetNATSURL() string             { return c.NATSURL }
+func (c *Config) GetHTTPMaxMessageBytes() int64  { return c.HTTPMaxMessageBytes }
+func (c *Config) GetHTTPServerAddress() string   { return c.HTTPServerAddress }
+func (c *Config) GetHTTPPublisherURL() string    { return c.HTTPPublisherURL }
+func (c *Config) GetIOFile() string              { return c.IOFile }
+func (c *Config) GetSQLMaxDeliver() int          { return c.SQLMaxDeliver }
+func (c *Config) GetSQLiteFile() string          { return c.SQLiteFile }
+func (c *Config) GetPostgresRequireSchema() bool { return c.PostgresRequireSchema }
+func (c *Config) GetPostgresMaxOpenConns() int   { return c.PostgresMaxOpenConns }
+func (c *Config) GetPostgresURL() string         { return c.PostgresURL }
+func (c *Config) GetAWSRegion() string           { return c.AWSRegion }
+func (c *Config) GetAWSAccountID() string        { return c.AWSAccountID }
+func (c *Config) GetAWSAccessKeyID() string      { return c.AWSAccessKeyID }
+func (c *Config) GetAWSSecretAccessKey() string  { return c.AWSSecretAccessKey }
+func (c *Config) GetAWSEndpoint() string         { return c.AWSEndpoint }
 
 func (c Config) String() string {
 	// Create a copy to avoid modifying the original
@@ -220,6 +227,9 @@ func (c *Config) Validate() error {
 	var errs []error
 
 	errs = append(errs, c.validateTransport()...)
+	if c.PostgresMaxInterruptions < 0 || c.PostgresMaxInterruptions > 1_000_000 {
+		errs = append(errs, errors.New("postgres: PostgresMaxInterruptions must be 0 through 1000000"))
+	}
 	switch strings.ToLower(c.PubSubSystem) {
 	case "sqlite", "postgres", "postgresql":
 		if _, err := transport.SQLDeliveryLimit(c); err != nil {

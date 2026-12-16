@@ -23,6 +23,8 @@
     <symbol id="activity" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
     <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
     <symbol id="tray" viewBox="0 0 24 24"><path d="M3 13 6 5h12l3 8v6H3ZM3 13h5l2 3h4l2-3h5"/></symbol>
+    <symbol id="pause-ring" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 9v6m4-6v6"/></symbol>
+    <symbol id="history" viewBox="0 0 24 24"><path d="M3 5v5h5M4 10a8.6 8.6 0 1 1 1 7m7-10v5l3 2"/></symbol>
     <symbol id="right" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
     <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
   </svg>
@@ -41,14 +43,16 @@
       <a href="#overview" aria-current="page"><svg><use href="#grid"/></svg>Overview</a>
       <a href="#stream"><svg><use href="#activity"/></svg>Live flow</a>
       <a href="#dead-letters"><svg><use href="#tray"/></svg>Dead letters</a>
+      <a href="#interruptions" id="interruptions-link" hidden><svg><use href="#pause-ring"/></svg>Interruptions</a>
+      <a href="#audit" id="audit-link" hidden><svg><use href="#history"/></svg>Audit log</a>
     </nav>
   </header>
   <main id="main" class="shell" tabindex="-1">
     <p id="error" class="alert" role="alert" hidden></p>
     <section id="overview">
-      <div class="intro">
+      <div class="intro" id="overviewHead">
         <div><h1>Message activity</h1><p id="caption">Waiting for the first handler sample</p></div>
-        <a class="quiet" href="/api/handlers" target="_blank" rel="noopener">View JSON ↗</a>
+        <a class="quiet" id="raw" href="/api/handlers" target="_blank" rel="noopener">View JSON ↗</a>
       </div>
       <div class="box first-message" id="first-message" hidden>
         <div><h2>Waiting for the first handler call</h2><p>@@first@@</p></div>
@@ -86,8 +90,8 @@
       <p class="note">Handled includes failed attempts. Counts cover this process. Latency uses recent samples. Rate uses successive reads.</p>
     </section>
     <section id="ops" hidden>
-      <div class="intro"><div><h1 id="opTitle">Live flow</h1><p id="opHint"></p></div>
-        <div class="flex role"><span hidden class="tag" id="access"></span><button id="lock" hidden>Lock console</button></div></div>
+      <div class="intro" id="opsHead"><div><h1 id="opTitle">Live flow</h1><p id="opHint"></p></div>
+        <div class="flex role" id="role">@@link@@<span hidden class="tag" id="access"></span><button id="lock" hidden>Lock console</button></div></div>
       <div id="inactive" class="box gate" hidden>
         <div class="sigil"><svg><use href="#activity"/></svg></div>
         <div><h2 id="inactive-title"></h2><p id="inactive-note"></p>
@@ -97,6 +101,10 @@
       <div id="gate" class="box gate" hidden>
         <div class="sigil"><svg><use href="#unlock"/></svg></div>
         <div><h2 id="gate-title">Unlock message activity</h2>
+          <div id="account" hidden>
+            <p>Use your work account to see the topics assigned to you. Sign out when you finish, especially on a shared device.</p>
+            <button type="button" class="primary" id="signin">Sign in with SSO <svg aria-hidden="true"><use href="#right"/></svg></button>
+          </div>
           <p id="access-guide">@@read@@</p>
           <p id="replay-guide" hidden>@@replay@@</p>
           <form id="unlockForm" autocomplete="off">
@@ -160,13 +168,38 @@
           <p class="note">Export page saves the displayed metadata, including identifiers. Keep the file private. Replay returns one message to its original topic. Resolve the cause first and check for external side effects. Other operators can update the queue while you review it.</p>
         </div>
       </div>
+      <div id="records" hidden>
+        <div class="flex filters queue-tools">
+          <label for="recordTopic">Source topic</label>
+          <select id="recordTopic"></select>
+          <button id="recordRefresh">Refresh</button>
+        </div>
+        <div class="box queue-box">
+          <div class="flex stripe"><b id="recordsTitle"></b><span role="status" id="recordsCount"></span></div>
+          <div id="recordRows"></div>
+        </div>
+        <div class="flex pager"><span id="recordRange"></span><button id="recordPrev">Previous</button><button id="recordNext">Next</button></div>
+        <p class="note" id="recordNote"></p>
+      </div>
     </section>
     <div class="flex foot"><span id="clock">No sample yet</span><span>Protoflow · <kbd>/</kbd> Find &nbsp; <kbd>Space</kbd> Pause</span></div>
   </main>
   <dialog id="confirm" aria-labelledby="modalHeading">
     <h2 id="modalHeading">Replay one message?</h2>
-    <p>The original consumer will receive another delivery. Side effects may run again.</p>
+    <p id="consequence">The original consumer will receive another delivery. Side effects may run again.</p>
     <dl id="selection"></dl>
+    <div id="reasonWrap" hidden>
+      <label for="reason">Reason for this action</label>
+      <select id="reason" required>
+        <option value="">Choose a reason</option>
+        <option value="fault-fixed">Fault fixed</option>
+        <option value="dependency-restored">Dependency restored</option>
+        <option value="duplicate-checked">Duplicate check complete</option>
+        <option value="investigation">Investigating interruption</option>
+        <option value="unsafe-delivery">Unsafe to process</option>
+        <option value="release-approved">Release approved</option>
+      </select>
+    </div>
     <p id="reviewGuard" class="note" hidden>The queue will check the identifiers, failure time and retry count before moving this delivery.</p>
     <div class="flex"><button id="cancel">Cancel</button><button id="retry" class="primary">Replay message</button></div>
   </dialog>

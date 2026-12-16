@@ -22,6 +22,10 @@ type operationEvent = postgres.Activity
 
 type operations struct {
 	instance       string
+	service        string
+	oidc           *operatorLogin
+	tokens         bool
+	audit          *postgres.Transport
 	history        *postgres.Transport
 	writer, reader [sha256.Size]byte
 	dlq            transport.DLQOperations
@@ -34,6 +38,7 @@ type operations struct {
 func newOperations(writer, reader string, subscriber message.Subscriber) *operations {
 	dlq, _ := subscriber.(transport.DLQOperations)
 	return &operations{
+		tokens: writer != "" || reader != "",
 		writer: sha256.Sum256([]byte(writer)), reader: sha256.Sum256([]byte(reader)), dlq: dlq,
 	}
 }
@@ -49,13 +54,33 @@ func (o *operations) access(token string) (authorized, canReplay bool) {
 	return writer|reader == 1, writer == 1
 }
 
+func (o *operations) isSecret(value string) bool {
+	if value == "" {
+		return false
+	}
+	secret, _ := o.access(value)
+	return secret || o.oidc != nil && value == o.oidc.config.ClientSecret
+}
+
+func (o *operations) sharedEvents(ctx context.Context, limit int, correlation string) ([]operationEvent, error) {
+	user, _ := OperationAccess(ctx)
+	if user.readAll {
+		return o.history.RecentActivity(ctx, limit, correlation)
+	}
+	topics := make([]string, 0, len(user.permissions))
+	for topic := range user.permissions {
+		topics = append(topics, topic)
+	}
+	return o.history.RecentActivityForTopics(ctx, limit, correlation, topics)
+}
+
 // Do not retain oversized backing strings, arbitrary headers or error text.
 // Omit invalid identifiers instead of truncating two distinct IDs to one value.
 func (o *operations) identifier(value string) string {
 	if len(value) == 0 || len(value) > 256 {
 		return ""
 	}
-	if secret, _ := o.access(value); secret {
+	if o.isSecret(value) {
 		return ""
 	}
 	for i := range len(value) {

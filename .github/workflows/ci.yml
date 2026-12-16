@@ -95,6 +95,17 @@ jobs:
     container:
       image: mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe
       options: --shm-size=1g
+    services:
+      postgres:
+        image: postgres:16-alpine
+        # This test database stays on the isolated job network, with no host ports.
+        env:
+          POSTGRES_PASSWORD: ops-${{ github.run_id }}-${{ github.run_attempt }}
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 4s
+          --health-retries 30
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -117,3 +128,8 @@ jobs:
         working-directory: tests/dashboard
         env:
           PROTOFLOW_BROWSERS: chromium,firefox,webkit
+      - name: Sign in, review interruptions, replay and inspect the audit log
+        run: go test -count=1 -race -timeout=5m -v -run '^TestOIDCOperatorBrowser$' ./internal/runtime
+        env:
+          PROTOFLOW_TEST_OPERATOR_BROWSERS: chromium,firefox,webkit
+          PROTOFLOW_TEST_POSTGRES_URL: postgres://postgres:ops-${{ github.run_id }}-${{ github.run_attempt }}@postgres:5432/postgres?sslmode=disable

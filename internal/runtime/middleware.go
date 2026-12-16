@@ -11,7 +11,6 @@ import (
 	"github.com/ThreeDotsLabs/watermill/message"
 	"github.com/ThreeDotsLabs/watermill/message/router/middleware"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -103,7 +102,7 @@ func MetricsMiddleware() MiddlewareRegistration {
 			s.router.AddSubscriberDecorators(metricsBuilder.DecorateSubscriber)
 
 			if s.Conf.MetricsPort > 0 {
-				s.RegisterHTTPHandler(s.Conf.MetricsPort, "/metrics", promhttp.Handler())
+				s.RegisterHTTPHandler(s.Conf.MetricsPort, "/metrics", s.metricsHandler())
 			}
 
 			return metricsBuilder.NewRouterMiddleware().Middleware, nil

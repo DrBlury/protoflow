@@ -50,11 +50,23 @@ type ServiceDependencies struct {
 	// get a transactional SQL executor through postgres.Tx(ctx). Returned
 	// messages and inbox completion commit with SQL writes through that executor.
 	PostgresTransactions bool
+	// PostgresSubscriptions declares durable subscribers before intake.
+	// The names are additive. Publish to the key and consume SubscriptionTopic(key,name).
+	PostgresSubscriptions map[string][]string
 	// PublishOnly registers contracts and queues for checks and operations but
 	// starts no consumers. Run a separate worker deployment against the same DB.
 	PublishOnly bool
 	// Instance is a non-secret replica label for the protected event timeline.
 	Instance string
+	// OperationsOIDC enables browser sign-in with scoped operations roles.
+	// It requires WebUIEnabled and a transactional PostgreSQL transport.
+	OperationsOIDC *OperationsOIDC
+	// OperationsService labels the audit trail for token clients. It defaults
+	// to the OIDC service name or "default" for token-only services.
+	OperationsService string
+	// OperationsHistory records shared transactional activity on a worker
+	// without giving it any operations credentials or exposing a listener.
+	OperationsHistory bool
 	// Dashboard optionally serves GET / on the WebUI listener. The page is public.
 	Dashboard                 http.Handler
 	Outbox                    OutboxStore
@@ -87,6 +99,7 @@ type Service struct {
 	handlerPrototypes map[string]func() proto.Message
 	protoRegistryMu   sync.RWMutex
 
+	namedSources   map[string]bool
 	subscriptions  []*subscription
 	subscriptionWG sync.WaitGroup
 
@@ -186,7 +199,7 @@ func TryNewService(conf *configpkg.Config, log loggingpkg.ServiceLogger, ctx con
 	}
 
 	s.router = router
-	if err = s.registerConfiguredMiddlewares(deps); err != nil {
+	if err = s.registerConfiguredMiddlewares(ctx, deps); err != nil {
 		return nil, errors.Join(err, s.releaseTransport())
 	}
 
@@ -296,11 +309,11 @@ func (s *Service) stop(cause error) {
 	s.stopHTTPServers()
 }
 
-func (s *Service) registerConfiguredMiddlewares(deps ServiceDependencies) error {
-	if s.Conf.OperationsToken != "" || s.Conf.OperationsReadToken != "" {
-		s.operations = newOperations(s.Conf.OperationsToken, s.Conf.OperationsReadToken, s.subscriber)
-		s.operations.history = s.queue
-		s.operations.instance = s.operations.identifier(deps.Instance)
+func (s *Service) registerConfiguredMiddlewares(ctx context.Context, deps ServiceDependencies) error {
+	if err := s.configureOperations(ctx, deps); err != nil {
+		return err
+	}
+	if s.operations != nil {
 		s.router.AddMiddleware(s.operations.observe)
 	}
 	var defaults []MiddlewareRegistration

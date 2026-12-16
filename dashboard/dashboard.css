@@ -11,8 +11,7 @@
   --warning: #fff2e9;
   --signal: #007a5c;
   --focus: #007686;
-  --mono:
-    ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   color-scheme: light;
   font:
     15px/1.5 -apple-system,
@@ -1374,5 +1373,187 @@ dialog .flex {
   #lookup select {
     flex: 1 1 100%;
     width: 100%;
+  }
+}
+
+#signin {
+  margin-top: 20px;
+}
+#extraLink {
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+#account + p:not([hidden]) {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+#access {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: min(52vw, 320px);
+}
+#reasonWrap {
+  display: grid;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 19px;
+}
+#reason {
+  width: 100%;
+  font-weight: 400;
+}
+#reason,
+#recordTopic {
+  appearance: none;
+  min-height: 40px;
+  padding-right: 32px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%2374909e' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E");
+  background-position: right 10px center;
+  background-size: 15px;
+  background-repeat: no-repeat;
+}
+#confirm .flex {
+  flex-wrap: wrap;
+}
+#recordTopic {
+  flex: 1;
+  max-width: 100%;
+  font: 13px var(--mono);
+}
+#recordRange {
+  margin-right: auto;
+}
+.record {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 4fr) minmax(134px, 2fr);
+  align-items: center;
+  gap: 12px 20px;
+  padding: 18px 22px 14px;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.record.interruption {
+  grid-template-columns: minmax(0, 5fr) minmax(0, 4fr) minmax(134px, 2fr) 92px;
+}
+.record .tag {
+  justify-self: start;
+}
+.record .time,
+.record .id {
+  margin-top: 4px;
+}
+.record-details {
+  border: 0;
+  grid-column: 1 / -1;
+}
+.record-details summary {
+  font-size: 13px;
+  font-weight: 550;
+  padding-block: 4px;
+  color: var(--aqua);
+  width: fit-content;
+}
+.record-details[open] summary,
+.record-details summary:hover {
+  background: none;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.record-details summary:focus-visible {
+  outline-offset: 2px;
+}
+.record-details dl {
+  margin-top: 8px;
+  padding: 15px;
+  border-radius: 10px;
+  background: var(--soft);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) minmax(260px, 1.5fr);
+  gap: 16px;
+}
+.record-details dl > div:last-child {
+  grid-column: 1 / -1;
+}
+.record-details dd {
+  font-size: 13px;
+}
+.record-details .link,
+.record-details > span {
+  display: block;
+  margin-top: 10px;
+  color: var(--aqua);
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: left;
+  font: 12px var(--mono);
+}
+@media (max-width: 730px) {
+  .record-details dl {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  }
+  nav:has(#audit-link:not([hidden])) {
+    gap: 10px;
+    justify-content: space-between;
+  }
+  nav:has(#audit-link:not([hidden])) svg {
+    display: none;
+  }
+  .record,
+  .record.interruption {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 14px;
+    gap: 10px;
+  }
+  .record-main {
+    grid-column: 1 / -1;
+  }
+  .record-meta {
+    grid-row: 2;
+  }
+  .record .tag {
+    justify-self: end;
+    grid-column: 2;
+    grid-row: 2;
+  }
+  .record-details {
+    grid-row: 3;
+  }
+  .interruption .record-details {
+    grid-column: 1;
+  }
+  .interruption .record-details[open] {
+    grid-column: 1/-1;
+  }
+  .interruption button:not(.link) {
+    grid-column: 2;
+  }
+  .interruption:has(details[open]) button:not(.link) {
+    grid-row: 4;
+  }
+  .record-details .flex {
+    gap: 4px;
+  }
+}
+@media (max-width: 510px) {
+  nav:has(#audit-link:not([hidden])) {
+    flex-wrap: wrap;
+    justify-content: center;
+    column-gap: 5vw;
+    row-gap: 2px;
+  }
+  nav:has(#audit-link:not([hidden])) a {
+    padding-block: 8px;
+  }
+  #records .stripe,
+  #records .pager {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  #records .stripe {
+    padding: 13px 14px;
   }
 }

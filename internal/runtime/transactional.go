@@ -11,17 +11,27 @@ import (
 	"github.com/drblury/protoflow/transport/postgres"
 )
 
+func (s *Service) validateWithoutInbox(deps ServiceDependencies) error {
+	if len(deps.PostgresSubscriptions) != 0 {
+		return errors.New("protoflow: PostgresSubscriptions requires PostgreSQL transactions")
+	}
+	if s.Conf.PostgresMaxInterruptions != 0 || s.Conf.PostgresRequireSchema {
+		return errors.New("protoflow: PostgresMaxInterruptions and PostgresRequireSchema require PostgreSQL transactions")
+	}
+	if s.Conf.PostgresTimeouts != (postgres.TransactionTimeouts{}) {
+		return errors.New("protoflow: PostgresTimeouts requires PostgreSQL transactions")
+	}
+	if deps.PublishOnly {
+		return errors.New("protoflow: publish-only registration requires PostgreSQL transactions")
+	}
+	return nil
+}
+
 // Require one native queue for both directions. Combining this guarantee
 // with an external outbox or a poison publisher would reopen the dual write.
 func (s *Service) configureInbox(ctx context.Context, deps ServiceDependencies) error {
 	if !deps.PostgresTransactions {
-		if s.Conf.PostgresTimeouts != (postgres.TransactionTimeouts{}) {
-			return errors.New("protoflow: PostgresTimeouts requires PostgreSQL transactions")
-		}
-		if deps.PublishOnly {
-			return errors.New("protoflow: publish-only registration requires PostgreSQL transactions")
-		}
-		return nil
+		return s.validateWithoutInbox(deps)
 	}
 	t, ok := s.publisher.(*postgres.Transport)
 	if !ok || t == nil || s.subscriber != t || deps.Outbox != nil || s.Conf.PoisonQueue != "" {
@@ -31,10 +41,20 @@ func (s *Service) configureInbox(ctx context.Context, deps ServiceDependencies) 
 	if err != nil {
 		return err
 	}
+	if err := inbox.SetInterruptionLimit(s.Conf.PostgresMaxInterruptions); err != nil {
+		return err
+	}
+	if err := t.EnsureSubscriptions(ctx, deps.PostgresSubscriptions); err != nil {
+		return err
+	}
+	s.namedSources = make(map[string]bool, len(deps.PostgresSubscriptions))
+	for topic := range deps.PostgresSubscriptions {
+		s.namedSources[topic] = true
+	}
 	s.inbox = inbox
 	s.queue = t
 	s.publishOnly = deps.PublishOnly
-	if s.Conf.OperationsToken != "" || s.Conf.OperationsReadToken != "" {
+	if s.operationsRequested(deps) {
 		return t.EnableHistory(ctx)
 	}
 	return nil

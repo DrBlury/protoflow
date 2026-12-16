@@ -2,6 +2,8 @@
 
 Start with the correlation ID returned by the application that accepted the work. The dashboard can follow that ID through several handlers and physical output topics. A native SQL queue also lets you recover one exhausted delivery after fixing its cause.
 
+For a team running PostgreSQL, start with [individual sign-in, topic permissions and the audit log](operations-access.md). If a pod died before it acknowledged a message, inspect [Interruptions](#review-an-interrupted-delivery) first. A pending delivery may still finish.
+
 Try the [parcel service](../examples/operations/main.go) with `go run ./examples/operations`. It binds to loopback, uses a disposable SQLite queue and deliberately fails the first label. Open the printed address, unlock the console with the token in the private file and look for `labels.print` under **Dead letters**. Replay it and follow the recovered delivery. Stopping the demo removes its temporary storage.
 
 ## Enable the console
@@ -32,20 +34,20 @@ func newService(ctx context.Context, logger protoflow.ServiceLogger) (*protoflow
 }
 ```
 
-Register handlers before calling `StartContext`. Open [the local console](http://127.0.0.1:8081/) and supply the dedicated token when prompted. A conflicting dashboard path fails startup.
+Register handlers before calling `StartContext`. Open [the local console](http://127.0.0.1:8081/) and supply the dedicated token when prompted. A conflicting dashboard path fails startup. The following table covers token-only deployments.
 
 | Configured credentials | Access |
 | --- | --- |
-| Neither token | No trace history or operations routes |
+| Neither token | No protected operations routes. PostgreSQL workers can still contribute history with `OperationsHistory` |
 | `OperationsReadToken` only | Inspect traces and native queue summaries. Replay returns 403 |
 | `OperationsToken` only | Read and replay eligible SQL deliveries |
 | Both | Each credential keeps its own permissions. The tokens must differ |
 
 Generate a fresh random value for each role, for example with `openssl rand -hex 32`. Provide values through your secret manager. Both tokens accept 32–256 visible ASCII characters with no spaces. Use separate application credentials. Restart the service to rotate a token.
 
-The page and `GET /api/handlers` are public on this listener. Handler summaries include counters and dependency health. The `X-Protoflow-Operations` response header reports `off`, `flow` or `queues`. The dashboard uses this hint to avoid prompting for a token on disabled views. All protected routes check permissions independently. Free-form errors and dependency details are omitted. For remote access, restrict the listener and use a TLS reverse proxy that preserves `Host`. Browser clients must use the same origin. `WebUICORSAllowedOrigins` applies only to the public handler summary.
+The page and any guide text are public on this listener. In token-only mode `GET /api/handlers` is also public, including counters and dependency health. [OIDC](operations-access.md) limits the summary to authorized inputs, hides dependencies and returns an empty list to anonymous clients. The `X-Protoflow-Operations` response header reports `off`, `flow` or `queues`. The dashboard uses this hint to avoid prompting for credentials on disabled views. All protected routes check permissions independently. Restrict the listener and use a TLS reverse proxy that preserves `Host` for remote access. Browser clients must use the same origin. `WebUICORSAllowedOrigins` applies only to the public summary.
 
-Operations routes accept a single `Authorization: Bearer <token>` header and an empty request body. Keep tokens out of URLs, page source, logs and browser storage.
+Built-in operations routes accept a single `Authorization: Bearer <token>` header and an empty request body. The console can also authenticate through OIDC when enabled. Keep tokens out of URLs, page source, logs and browser storage.
 
 ## Help a new operator get started
 
@@ -57,7 +59,7 @@ Use **Clear** to switch requests. A search or event filter hides the cards until
 
 ### Open a request from another tool
 
-For a known dashboard, append `/#stream/parcel-1001` to its origin, replacing `parcel-1001` with the public correlation ID. Hatch can open the same view from its local API explorer. Unlock with a read token. **Clear** returns to the recent list.
+For a known dashboard, append `/#stream/parcel-1001` to its origin, replacing `parcel-1001` with the public correlation ID. Hatch can open the same view from its local API explorer. Unlock with a read token or open the link after signing in. The OIDC redirect returns to **Live flow** and discards any previous search. **Clear** returns to the recent list.
 
 Use only non-sensitive IDs. The fragment accepts 1–31 ASCII letters, digits, dots, underscores or hyphens, beginning with a letter or digit. Longer IDs still work through the **Correlation ID** field. The dashboard replaces the fragment with `#stream` and makes the filtered events request after authentication. The link can appear in browser history or copied text. The authenticated request includes the ID in its query. Never put tokens or payload data in a link. Locking or reloading clears the selection.
 
@@ -70,11 +72,14 @@ console := dashboard.WithGuide("Repair desk", dashboard.Guide{
     FirstMessage: "Submit a repair. Open Live flow and select its request.",
     ReadAccess: "Use the read token issued for the repair service.",
     ReplayAccess: "The service owner provides replay access separately.",
+    ExtraLink: dashboard.Link{Name: "Deliveries", Path: "/deliveries"},
 })
 deps := protoflow.ServiceDependencies{Dashboard: console}
 ```
 
 Pass `deps` to the same service constructor as in [Enable the console](#enable-the-console). Defaults remain available through `dashboard.ForService(name)`. The guide grants no permissions.
+
+Only set `ExtraLink` if the service also mounts the page. A successful operations read reveals this link to a same-origin path such as `/deliveries`. The label and path are public. The link carries no token, session binding, query or fragment. The linked page must authenticate data requests independently, for example through a [protected operation](operations-access.md#add-a-protected-operation).
 
 ## Trace one workflow
 
@@ -82,11 +87,11 @@ Pass `protoflow.ContextWithCorrelationID(ctx, requestID)` to the first service p
 
 External producers that bypass the service should set `correlation_id` in the message metadata. The standard middleware can generate an ID on receipt for older messages without one, but that ID is local to the attempt. Existing queue rows retain their original metadata.
 
-`GET /api/events?correlation_id=req-57&limit=100` returns newest completions first. Both parameters are optional. The limit accepts 1–512 entries. The response includes `capacity`, `dlq_supported`, `dlq_summary`, `dlq_review`, `dlq_search`, `dlq_topics`, `can_replay` and an `items` array. Only a replay credential on a supported transport returns `can_replay: true`.
+`GET /api/events?correlation_id=req-57&limit=100` returns recent completions. Both parameters are optional. The limit accepts 1–512 entries. The response includes `capacity`, `dlq_supported`, `dlq_summary`, `dlq_review`, `dlq_search`, `dlq_topics`, `can_replay` and an `items` array. Check `replay_topics` to decide which input queues offer write controls. The legacy `can_replay` flag reports whether the account has any replay permission on a supported transport. `identity` contains the actor, issuer, service and whether the caller used a session. `audit` and `interruptions` indicate which additional views are available.
 
 | Field | Meaning |
 | --- | --- |
-| `id`, `at` | Process-local sequence as a string and UTC completion timestamp |
+| `id`, `at` | Sequence as a decimal string and UTC timestamp. Shared history uses a database sequence |
 | `topic`, `handler` | Physical topic and handler name when available |
 | `message_id`, `correlation_id` | Delivery identity and workflow identity |
 | `kind` | `published`, `processed`, `failed`, `poisoned` or `replayed` |
@@ -97,6 +102,17 @@ A successful publication means the transport accepted the call. A handler can st
 By default each process retains its latest 512 completions in memory. Restarting clears the trace. Query the replica that handled the request. The feed excludes payloads, arbitrary metadata and raw failures. Keep credentials and personal information out of names, topics and IDs. Identifiers longer than 256 bytes or outside visible ASCII are omitted.
 
 For [transactional PostgreSQL workers](transactional-workers.md), `shared: true` indicates a database window of roughly 65,536 event IDs. The correlation filter runs before the 512-row page limit. The optional `instance` field identifies the replica. IDs are database sequence numbers. Commit and observation order can differ between replicas. Success records for handlers and their queued outputs commit together. Failed attempts, standalone publish observations and manual replay markers are best effort. A redelivery of an already committed input does not add a second successful handler record.
+
+## Review an interrupted delivery
+
+On a native transactional PostgreSQL queue, open **Interruptions**. Choose a topic, expand **Delivery history** and check the message ID, correlation ID and recent lease expiries. A worker might have finished an external call before losing its lease. Check that system before releasing work. See the [worker recovery guide](interrupted-deliveries.md) for automatic holds, streaks and monitoring.
+
+1. Use `GET /api/interruptions?limit=25&offset=0`. Add `topic` to narrow the list. Only authorized, registered inputs appear. Limits are 1–100 and offsets 0–1,000,000. The response includes `total`, `held` and `items`. A settled delivery disappears from this view.
+2. Read `id` as a decimal string. Each item reports `topic`, `message_id`, `correlation_id`, `state`, `can_manage`, `revision`, `created_at`, `last_interrupted_at`, `recent_interruptions` (up to eight lease deadlines, newest first), `interruptions`, `consecutive` and `retry_count`.
+3. If `can_manage` is true, use **Hold** to stop the next attempt or **Release** after checking the cause. Select a [reason](operations-access.md#record-a-decision). API clients send `POST /api/interruptions/42/hold?topic=orders&revision=…` or `POST /api/interruptions/42/release?topic=orders&revision=…` with that reason and an empty body. Both actions require the reviewed revision.
+4. Check the returned `id`, `topic` and `state` and the **Audit log**. A hold on an `available` delivery returns `held`. A hold on a `leased` delivery returns `hold_requested` and takes effect on the next attempt. An active handler can still finish. Releasing either state returns `released` and resets the consecutive count.
+
+On `404`, `409` or `412`, refresh and check whether the delivery settled, committed or changed during review. If the response was lost, check the [audit record](operations-access.md#verify-the-outcome) before acting again. A release only makes the row eligible for normal processing.
 
 ## Recover a delivery
 
@@ -121,16 +137,16 @@ The summary and the current page are separate reads. Counts can change between t
 3. Check the original failure in your trusted application logs. Fix the cause and confirm any external side effects are idempotent.
 4. Use **Review** and confirm the selected delivery. API clients should [send the reviewed revision](#confirm-the-reviewed-delivery) with `POST /api/dlq/42/replay?topic=orders.created&revision=…` and no body. A 200 response such as `{"id":"42","topic":"orders.created","state":"replayed"}` confirms the atomic move back to the original queue. Follow the correlation ID to check the business outcome.
 
-Authenticated replay requests emit an info-level `Dead-letter replay` record with `topic`, `queue_id` and `result`. Unknown topics and malformed identifiers are omitted from the values. Use your access proxy to attribute an action to an individual when multiple operators share a role.
+Authenticated replay requests emit an info-level `Dead-letter replay` record with `topic`, `queue_id` and `result`. Unknown topics and malformed identifiers are omitted. Native PostgreSQL also commits a [durable decision record](operations-access.md#verify-the-outcome) with every successful HTTP replay. Shared tokens identify only a role. Use OIDC to attribute decisions to individual accounts.
 
-Replay preserves the message ID, body, metadata and correlation. It resets the transport retry count. A failed transfer leaves the dead letter in place. If two operators select the same row, only one can move it. Retrying after a lost response may return 404. Refresh the queue and trace before acting again. There is no bulk replay, retarget or purge route.
+Replay preserves the message ID, body, metadata and correlation. It resets the transport retry count. A failed transfer leaves the dead letter in place. If two operators select the same row, only one can move it. Retrying after a lost response may return 404. Check the audit log when available and refresh the queue and trace before acting again. There is no bulk replay, retarget or purge route.
 
 Use `ReplayDeadLetter` or the protected HTTP route to preserve identity on either SQL transport. The older `ReplayDLQMessage` and `ReplayAllDLQ` methods behave differently across transports. [PostgreSQL preserves the original message ID](../transport/postgres/work_test.go) so a committed inbox entry can suppress a duplicate effect. [SQLite appends a replay suffix](../transport/sqlite/sqlite.go) and returns `sql.ErrNoRows` on a second `ReplayDLQMessage` call for a removed row. These older methods do not check a reviewed revision.
 
 | Status | What to check |
 | --- | --- |
 | 400 or 405 | Use the documented method, unique parameters and an empty body |
-| 401 or 403 | Check the bearer token, its role and the same-origin browser policy |
+| 401 or 403 | Check the session or bearer token, topic grants and same-origin policy |
 | 404 | Operations may be disabled, the topic may be unavailable, or another operator moved the row |
 | 409 | The original message ID is already active. Wait for it to finish and refresh |
 | 412 | The delivery changed since the operator reviewed it. Inspect the new record. |
@@ -175,13 +191,14 @@ New native SQL services return a 64-character `revision` on rows with displayabl
 ```sh
 printf 'Authorization: Bearer %s\n' "$PROTOFLOW_OPERATIONS_TOKEN" | \
   curl --silent --show-error --fail-with-body --request POST --header @- \
+  --header "X-Protoflow-Reason: fault-fixed" \
   --url-query "topic=$TOPIC" --url-query "revision=$REVISION" \
   "http://127.0.0.1:8081/api/dlq/$QUEUE_ID/replay"
 ```
 
 The revision covers the topic, row ID, message ID, correlation ID, failure time and retry count. It is checked inside the transaction that moves the row. It does not cover payload bytes or authenticate a caller. A changed snapshot returns `412` and leaves the queues untouched. Re-read and review it. Never silently retry without a revision. A missing row returns `404`. A read credential cannot replay a row, even with its revision.
 
-The original topic-and-row request remains available to older clients and does not check the reviewed metadata. Upgrade all dashboard instances and clients before relying on the conditional behavior. No queue schema migration is required.
+OIDC requires the revision and a [reason](operations-access.md#record-a-decision). The original topic-and-row request remains available to bearer clients and skips the metadata check. Upgrade all dashboard instances and clients before relying on conditional replay. Apply the PostgreSQL queue migrations before using the audit and interruption views.
 
 ### Slow workers and restarts
 
@@ -191,6 +208,6 @@ SQLite and PostgreSQL workers renew an active delivery every third of the lease 
 
 Watch the handler context for cancellation when ownership is lost. A stalled worker can still have completed an external write before it learned about the takeover. Keep those writes idempotent. Put a deadline on long-running dependencies because a healthy polling loop continues to renew a blocked delivery.
 
-There is no schema change. Both transports use the existing `locked_until` column. Upgrade every worker sharing the queue before relying on the ownership checks. Drain earlier workers first when processing can exceed the old lease.
+Both transports use `locked_until`. The PostgreSQL queue migration also records claim generations and interruption history. Upgrade every worker sharing the queue before relying on the ownership checks. Drain earlier workers first when processing can exceed the old lease.
 
 Run `scripts/test-brokers.sh -run 'TestOperationsNativeDLQ|TestPostgresLease|TestExpiredWorker' ./internal/runtime ./transport/postgres ./transport/sqlite` to exercise real SQLite and disposable PostgreSQL delivery, supplied and generated correlation IDs, concurrent claims and a final acknowledgement.

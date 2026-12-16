@@ -34,6 +34,8 @@ type Config struct {
 	// pointed at this journal's database and search path. A dead letter
 	// pauses only its own scope until it is replayed.
 	PostgresTransactions bool
+	// RequireSchema verifies pre-applied journal tables without issuing DDL.
+	RequireSchema bool
 	// PostgresTimeouts bounds admission when PostgresTransactions is enabled.
 	// Relay and decision transactions inherit the service's limits.
 	PostgresTimeouts postgres.TransactionTimeouts
@@ -128,7 +130,7 @@ func Open[C, S any](ctx context.Context, db *sql.DB, cfg Config) (*Journal[C, S]
 	if cfg.RetryAfter < time.Millisecond {
 		return nil, errors.New("retry interval must be at least one millisecond")
 	}
-	if err := initSchema(ctx, db, cfg.Dialect); err != nil {
+	if err := prepareSchema(ctx, db, cfg); err != nil {
 		return nil, err
 	}
 	return &Journal[C, S]{db: db, cfg: cfg, wake: make(chan struct{}, 1)}, nil
@@ -148,19 +150,12 @@ func beginWrite(ctx context.Context, db *sql.DB, dialect Dialect) (*sql.Tx, erro
 	return db.BeginTx(ctx, nil)
 }
 
-func initSchema(ctx context.Context, db *sql.DB, dialect Dialect) error {
-	tx, err := beginWrite(ctx, db, dialect)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if dialect == Postgres {
-		// IF NOT EXISTS alone can race in pg_type during concurrent first boot.
-		if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(1742026114)`); err != nil {
-			return err
-		}
-	}
-	for _, statement := range []string{
+// SchemaSQL returns the journal bootstrap DDL for use in a versioned
+// application migration. Execute on the same search path as Open.
+func SchemaSQL() string { return strings.Join(journalDDL(), ";\n") + ";\n" }
+
+func journalDDL() []string {
+	return []string{
 		`CREATE TABLE IF NOT EXISTS protoflow_command_scopes (
    topic TEXT NOT NULL, scope TEXT NOT NULL,
    accepted BIGINT NOT NULL DEFAULT 0, processed BIGINT NOT NULL DEFAULT 0,
@@ -178,7 +173,41 @@ func initSchema(ctx context.Context, db *sql.DB, dialect Dialect) error {
   )`,
 		`CREATE INDEX IF NOT EXISTS protoflow_command_due
    ON protoflow_commands(topic,retry_ms,scope) WHERE state='pending'`,
+	}
+}
+
+func prepareSchema(ctx context.Context, db *sql.DB, cfg Config) error {
+	if !cfg.RequireSchema {
+		return initSchema(ctx, db, cfg.Dialect)
+	}
+	for _, stmt := range []string{
+		"SELECT topic,scope,accepted,processed,projection FROM protoflow_command_scopes WHERE false",
+		"SELECT topic,scope,position,id,key_hash,payload,correlation_id,state,outcome,reason,attempts,retry_ms,accepted_ms,decided_ms FROM protoflow_commands WHERE false",
 	} {
+		rows, err := db.QueryContext(ctx, stmt)
+		if err != nil {
+			return errors.New("journal: missing journal schema or access, apply journal.SchemaSQL first")
+		}
+		if err = rows.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func initSchema(ctx context.Context, db *sql.DB, dialect Dialect) error {
+	tx, err := beginWrite(ctx, db, dialect)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if dialect == Postgres {
+		// IF NOT EXISTS alone can race in pg_type during concurrent first boot.
+		if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(1742026114)`); err != nil {
+			return err
+		}
+	}
+	for _, statement := range journalDDL() {
 		if _, err = tx.ExecContext(ctx, statement); err != nil {
 			return err
 		}

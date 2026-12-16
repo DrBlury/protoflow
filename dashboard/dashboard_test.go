@@ -64,3 +64,21 @@ func TestDashboard(t *testing.T) {
 		t.Fatal("dashboard must only serve reads of its mount point")
 	}
 }
+
+func TestGuideLinksAreLocalAndCredentialFree(t *testing.T) {
+	render := func(path string) string {
+		w := httptest.NewRecorder()
+		dashboard.WithGuide("Test", dashboard.Guide{
+			ExtraLink: dashboard.Link{Name: `Review <deliveries>`, Path: path},
+		}).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+		return w.Body.String()
+	}
+	if !strings.Contains(render("/deliveries"), `id="extraLink" href="/deliveries" hidden>Review &lt;deliveries&gt;`) {
+		t.Fatal("expected a hidden local link with an escaped label")
+	}
+	for _, invalid := range []string{"", "/", "//example.org", "https://example.org/", "/a/../b", "/a?token=hidden", "/a#secret", "/%2fother", `/a" onclick="bad`, `/\outside`} {
+		if strings.Contains(render(invalid), `id="extraLink"`) {
+			t.Errorf("allowed unsafe tool link %q", invalid)
+		}
+	}
+}
