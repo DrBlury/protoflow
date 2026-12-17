@@ -11,19 +11,25 @@
 
 **Route events between Go handlers and follow a request across topics.** Protoflow manages a [Watermill](https://watermill.io/) router, subscribers and publishers. Use Protobuf, JSON, CloudEvents or raw messages. Start with an in-memory channel or choose a transport for the delivery guarantees you need.
 
-[Quick start](#quick-start) · [Recover a parcel](#trace-and-recover-a-parcel) · [Route several topics](#route-several-topics) · [HTTP to events](docs/http-to-events.md) · [Transports](#supported-transports) · [Examples](#examples) · [Brand kit](assets/brand)
+[Quick start](#quick-start) · [Recover a parcel](#trace-and-recover-a-parcel) · [Examples](#examples) · [v1.0.0 features](docs/FEATURES.md) · [Upgrade from v0.5.1](docs/UPGRADING.md) · [All guides](docs/README.md) · [Roadmap](ROADMAP.md)
 
 ## Quick start
 
-From a checkout with Go 1.26 or newer, run the [in-memory example](examples/simple/main.go). It publishes one order, prints `Receipt created for order-1042` and shuts down.
+With Go 1.26 or newer, run the [in-memory example](examples/simple/main.go). It publishes one order, prints `Receipt created for order-1042` and shuts down.
 
 ```sh
-git clone https://github.com/DrBlury/protoflow.git
+go run github.com/drblury/protoflow/examples/simple@v1.0.0
+```
+
+To try the rest of the examples, check out the matching source.
+
+```sh
+git clone --branch v1.0.0 --depth 1 https://github.com/DrBlury/protoflow.git
 cd protoflow
 go run ./examples/simple
 ```
 
-To use the APIs shown here in your own module, run `go get github.com/drblury/protoflow@main` and commit the resolved version in `go.mod` and `go.sum`.
+To use the APIs shown here in your own module, run `go get github.com/drblury/protoflow@v1.0.0` and commit the resolved version in `go.mod` and `go.sum`.
 
 ## Trace and recover a parcel
 
@@ -42,9 +48,9 @@ go run ./examples/operations
 
 [![One live request has three message IDs. The label keeps its ID through failure, replay and processing.](assets/parcel-trace.png)](docs/operations.md)
 
-[Find a failed delivery](docs/operations.md#find-one-delivery) by request, message or exact queue ID. One search checks the SQL inputs your role can read. A process restart leaves SQL dead letters available. Export the selected page of metadata for a teammate. Replay checks one reviewed row inside the database transaction.
+[Find a failed delivery](docs/operations.md#find-one-delivery) by request, message or exact queue ID. One search checks the SQL inputs your role can read. SQL dead letters survive a process restart when you keep the queue database. Export the selected page of metadata for a teammate. Replay checks one reviewed row inside the database transaction.
 
-The optional [console](docs/operations.md#enable-the-console) supports separate read and replay credentials. Transactional PostgreSQL services can use [individual sign-in, topic permissions and audit](docs/operations-access.md). Live flow keeps 512 completions in memory by default. With PostgreSQL activity enabled, it reads a shared window across replicas. The feed excludes payloads and raw errors. Queue review and replay use native SQLite or PostgreSQL message transports.
+The optional [console](docs/operations.md#enable-the-console) supports separate read and replay credentials. Transactional PostgreSQL services can use [individual sign-in, topic permissions and audit](docs/operations-access.md). Outside transactional PostgreSQL, enabled Live flow retains up to 512 completions in memory per process. With transactional PostgreSQL and activity recording enabled on each writer, the console reads a shared window across replicas. The feed excludes payloads and raw errors. Queue review and replay use native SQLite or PostgreSQL message transports.
 
 ## Route several topics
 
@@ -71,7 +77,7 @@ func registerOrders(svc *protoflow.Service) error {
 }
 ```
 
-Either input invokes the same handler independently. Each result goes to every destination in declaration order. Outside transactional PostgreSQL a failure can leave one destination with a copy while another has none. On retry, deduplicate effects using `protoflow.MetadataKeyRouteID` and a domain key for the business operation. The [routing guide](docs/handlers/routing.md) covers all four formats, cycles and partial publication.
+Each input invokes the same handler independently. Protoflow submits each result to the destinations in declaration order. Consumers may finish in a different order. Outside transactional PostgreSQL a failure can leave one destination with a copy while another has none. On retry, deduplicate effects using `protoflow.MetadataKeyRouteID` and a domain key for the business operation. The [routing guide](docs/handlers/routing.md) covers all four formats, cycles and partial publication.
 
 | Question | Where to verify |
 | --- | --- |
@@ -84,7 +90,7 @@ Either input invokes the same handler independently. Each result goes to every d
 
 ## Run replaceable workers
 
-With [PostgreSQL transactions](docs/transactional-workers.md) enabled, the worker commits its duplicate check, SQL changes and every output queue row together. A replacement can acknowledge the original delivery without repeating the committed change. The protected Live flow window spans replicas. Clients still need stable retry keys and external calls need their own safeguards.
+With [PostgreSQL transactions](docs/transactional-workers.md) enabled, the worker commits its duplicate check, SQL changes and every output queue row together. A replacement can acknowledge the original delivery without repeating the committed change. Enable [activity recording](docs/operations.md) on workers to follow deliveries across replicas. Clients still need stable retry keys and external calls need their own safeguards.
 
 | Check | Evidence |
 | --- | --- |
@@ -123,15 +129,15 @@ If the API and worker share a service, [`svc.PublishCheckedJSON`](docs/http-to-e
 
 Use `RegisterJSONHandler` for this payload. A handler can read the ID from `evt.CorrelationID()` or `protoflow.CorrelationIDFromContext(ctx)`. Passing its context to `PublishProto` or `PublishData` carries the same ID into a protobuf message or CloudEvent. [Compare payload contracts](docs/http-to-events.md#choose-a-payload-contract).
 
-In a generated service with operations enabled, choose **Open Live flow** in a [linked local explorer](docs/operations.md#open-a-request-from-another-tool) or use **Copy trace command** to follow the submission in a terminal. The [HTTP guide](docs/http-to-events.md) follows the ID to a consumer and a stored receipt.
+In a generated service with operations enabled, choose **Open Live flow** in a [linked local explorer](docs/operations.md#open-a-request-from-another-tool) or use **Copy trace command** to follow the submission in a terminal. The [HTTP guide](docs/http-to-events.md) follows the ID to a consumer. The standalone example logs receipt. Hatch can generate a service that stores it.
 
 ### Handle competing writes
 
-When a client loses a response, a second submission can otherwise reserve stock twice. The optional [command journal](docs/command-journal.md) accepts an idempotency key, keeps per-scope order in SQLite or PostgreSQL and retries delivery. With a [shared PostgreSQL queue](docs/command-journal.md#run-replaceable-workers), even a long period at zero workers leaves one queued copy per active scope. [Run the journal service tests](journal/service_test.go) with `go test -race -v ./journal`.
+When a client loses a response, a second submission can otherwise reserve stock twice. The optional [command journal](docs/command-journal.md) accepts an idempotency key, keeps per-scope order in SQLite or PostgreSQL and retries delivery. With the [transactional PostgreSQL relay](docs/command-journal.md#run-replaceable-workers) running, the next command in each scope can stay queued while workers are offline. The relay records the handoff and enqueue in one commit. [Run the journal service tests](journal/service_test.go) with `go test -race -v ./journal`.
 
 ### Register a Protobuf handler
 
-Use an existing service context and your generated `models.OrderCreated` type.
+Use an existing service context and your generated `models.OrderCreated` type. The [example schema](examples/models/orders.proto) defines the fields below.
 
 ```go
 // 1. Choose a built-in transport. No registration import is needed.
@@ -166,14 +172,16 @@ return svc.Start(ctx)
 
 For a combined API and worker, use `svc.StartContext(workerCtx)` in a goroutine when the host already handles process signals. Use `svc.WaitReady(startupCtx)` before publishing and `svc.Ready(ctx)` for a local readiness probe. Core NATS and JetStream report a temporary disconnection as `ErrTransportDisconnected` and recover readiness after reconnecting. Losing a subscription permanently stops the service and returns `ErrSubscriptionLost`. [Lifecycle guidance](docs/configuration/README.md#service-lifecycle) covers startup failures and shutdown.
 
-## Supported Transports
+## Supported transports
+
+Check the [adapter guide](docs/transports/README.md) for message retention, delayed delivery and recovery limits.
 
 | Transport | Config Value | Use Case |
 |-----------|--------------|----------|
 | Go Channels | `"channel"` | Testing, local development |
 | Kafka | `"kafka"` | Partitioned event logs and consumer groups |
 | RabbitMQ | `"rabbitmq"` | Traditional message queuing |
-| AWS SNS/SQS | `"aws"` | Cloud-native pub/sub |
+| AWS SNS/SQS | `"aws"` | SNS topics with matching SQS queue names |
 | Core NATS | `"nats"` | Live fan-out or queue groups |
 | NATS JetStream | `"nats-jetstream"` | Durable subscriptions and delayed delivery |
 | SQLite | `"sqlite"` | Embedded persistent queues |
@@ -181,11 +189,11 @@ For a combined API and worker, use `svc.StartContext(workerCtx)` in a goroutine 
 | HTTP | `"http"` | HTTP message publisher and subscriber |
 | File I/O | `"io"` | Append messages to a local file |
 
-## Default Middleware Stack
+## Default middleware stack
 
-The default chain adds correlation IDs, logs message IDs and sizes, starts OpenTelemetry spans and records Prometheus metrics when enabled. An optional poison queue wraps protobuf validation and handling. Transient errors use exponential backoff. Outgoing messages go through the configured outbox. The innermost middleware converts handler panics into errors.
+The default chain adds correlation IDs, logs message IDs and sizes, starts OpenTelemetry spans and records Prometheus metrics when enabled. An optional poison queue wraps protobuf validation and handling. Transient errors use exponential backoff. The optional outbox hook sees returned messages before publication. Applications supply the store and recovery process. The innermost middleware converts handler panics into errors.
 
-CloudEvents use `<event-type>.dead` for dead letters. A dead-letter forward retains the original event ID and type. A [routed output](docs/handlers/routing.md#cloudevents) receives a new event ID and the destination type. Each forwarded delivery has its own transport ID. A failed forward returns an error to the router.
+Outside transactional PostgreSQL, the [CloudEvents handler](docs/cloudevents-model.md) sends dead letters to `<event-type>.dead`. A dead-letter forward retains the original event ID and type. A [routed output](docs/handlers/routing.md#cloudevents) receives a new event ID and the destination type. Each forwarded delivery has its own transport ID. A failed forward returns an error to the router. In transactional PostgreSQL every handler error rolls back, including `ErrSkip`. The native SQL queue manages dead letters.
 
 Set [`Config.SQLMaxDeliver`](docs/configuration/README.md#sql-delivery-limits) to control how many native deliveries a failing SQLite or PostgreSQL message receives. The same setting works on both. Handler retries run inside each delivery.
 
@@ -201,15 +209,18 @@ See [configuration and delivery settings](docs/configuration/README.md) for retr
 | `go run ./examples/sqlite` | Immediate and delayed jobs in an isolated temporary database |
 | `go run ./examples/hooks` | Lifecycle hooks with real handler names and retry counts |
 | `go run ./examples/dlq_metrics` | A local Prometheus endpoint showing successful poison forwards |
+| `go run ./examples/postgres` | Immediate and delayed orders, plus a poison forward. Use a [disposable PostgreSQL database](docs/configuration/README.md#verify-a-poison-forward). This example uses a plain queue. |
+| `go run ./examples/proto` | Send and confirm a ProtoJSON order through two SNS topics and their SQS queues. [Start a disposable emulator](docs/configuration/README.md#try-an-order-on-moto) first. |
 | `go run ./examples/json` | A RabbitMQ worker using `RABBITMQ_URL` |
-| `go run ./examples/nats-cloudevents-delayed` | Scheduled CloudEvents on a JetStream server using `NATS_URL` |
+| `go run ./examples/nats-cloudevents-delayed` | [Delayed CloudEvents and retries](examples/nats-cloudevents-delayed/README.md) on a JetStream server using `NATS_URL` |
 | `go run ./examples/full` | A Kafka service with custom middleware and a sample validator |
 
 ## Developer guides
 
 - [Handlers](docs/handlers/README.md) covers typed messages, metadata, logging and error classification.
 - [Configuration](docs/configuration/README.md) describes transports, timeouts, retries and custom middleware.
-- [Development](docs/development/README.md) lists the Go and Task commands. The [broker suite](scripts/test-brokers.sh) runs with disposable PostgreSQL and NATS containers.
+- [Contract checks](docs/asyncapi-integration.md) and [tracing](docs/otel-tracing.md) explain what to configure in your application.
+- [Development](docs/development/README.md) lists the Go and Task commands. The [broker suite](scripts/test-brokers.sh) runs with disposable PostgreSQL, NATS and Moto containers.
 - [Contributing](CONTRIBUTING.md) explains how to verify the console, review delivery guarantees and run checks across the three projects.
 
 [Brand kit](assets/brand) · [Generate the 3D kingfisher](tools/banner) · [MIT license](LICENSE)

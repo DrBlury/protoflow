@@ -1,6 +1,6 @@
 # Accept a command once and process it in order
 
-Use [journal](../journal) for a bounded state machine such as reserving one warehouse's inventory or reconciling one account. It keeps commands, idempotency records, decisions and the latest projection in the same SQL database. The relay uses a normal Protoflow JSON producer. The worker can run in another process with access to the same tables.
+Use [journal](../journal) for a bounded state machine such as reserving one warehouse's inventory or reconciling one account. It keeps commands, idempotency records, decisions and the latest projection in the same SQL database. The lease-based relay uses a Protoflow JSON producer. The [transactional relay](#run-replaceable-workers) requires the concrete service and the same PostgreSQL database. The worker can run in another process with access to the same tables.
 
 [Run the service test](../journal/service_test.go) for a complete application using the public API. The SQLite case uses a local channel. The PostgreSQL case uses a separate database transport pool.
 
@@ -9,7 +9,7 @@ go test -race -v ./journal
 scripts/test-brokers.sh -shuffle=on -v ./journal
 ```
 
-The second command starts disposable PostgreSQL and NATS containers. The [relay tests](../journal/relay_test.go) simulate lost deliveries, temporary publisher errors and a restart. The [concurrency tests](../journal/journal_test.go) exercise duplicate submissions and competing consumers.
+The second command starts disposable PostgreSQL, NATS and Moto containers. The [relay tests](../journal/relay_test.go) simulate lost deliveries, temporary publisher errors and a restart. The [concurrency tests](../journal/journal_test.go) exercise duplicate submissions and competing consumers.
 
 ## Follow a real warehouse order
 
@@ -34,6 +34,8 @@ Compare the returned digest with `journal.CommandDigest(command)` for the typed 
 Restrict this endpoint to authorized readers. A digest lets someone test guesses about the original data. It cannot prove authenticity or protect against an attacker who can rewrite the journal.
 
 ## Wire a service
+
+This example uses the lease-based relay. For a generated service with replaceable pods, [start with the shared PostgreSQL configuration](#run-replaceable-workers). The [Hatch warehouse scenario](https://github.com/DrBlury/hatch/blob/v1.0.0/docs/SCENARIOS.md) can generate either arrangement.
 
 Choose the business entity that needs ordering. Two reservations for the same warehouse share a scope, while another warehouse can progress independently. Resolve permissions before using a scope from the URL.
 
@@ -90,12 +92,14 @@ Register before starting your service. Run `book.Run(workerCtx, svc)` in a gorou
 
 ## Connect APIWeaver
 
-Validate the request and require a single `Idempotency-Key` header for the business attempt. The key must start with an ASCII letter or digit and use at most 128 letters, digits, periods, underscores, colons or hyphens. The same rules apply to correlation IDs. Scope identifiers allow up to 64 characters and exclude colons.
+Validate the request and require a single `Idempotency-Key` header for the business attempt. The key must start with an ASCII letter or digit and use at most 128 letters, digits, periods, underscores, colons or hyphens. The same rules apply to nonempty correlation IDs. If no correlation ID is provided, the journal generates one. Scope identifiers allow up to 64 characters and exclude colons.
 
 ```go
 ctx := protoflow.ContextWithCorrelationID(r.Context(), responder.RequestIDFromContext(r.Context()))
 op, replay, err := book.Submit(ctx, warehouse, key, command)
 ```
+
+The following HTTP behavior is implemented by Hatch’s scenario handlers. A standalone journal returns Go values and errors. Your HTTP application sets these response codes and headers.
 
 | Result | HTTP contract |
 | --- | --- |
@@ -143,7 +147,7 @@ The journal remains the admission record. The queue owns retries after handoff. 
 - Watch for old pending commands and a rising attempt count. A worker returning an error indefinitely blocks only its own scope. Investigate invalid stored data and handler failures. Use `OnError` for relay failures. Keep request bodies and credentials out of logs.
 - With a separate broker the relay reserves only the next command in each scope and releases SQL locks before publishing. Another relay can take over when a lease expires. Keep clocks synchronized and choose a lease longer than normal delivery and decision latency.
 - The state transition is one SQL transaction. A callback can run again after a rollback. Keep it deterministic and free of network calls. An external email, transfer or deployment needs its own durable handoff and idempotent recipient. Only use `OutboxStore` with a separate nontransactional transport.
-- `Open` creates `protoflow_command_scopes` and `protoflow_commands`. Plan migrations, permissions, capacity, encryption and data retention before production use. Keys are hashed. Request data and decisions remain in SQL. Removing idempotency history changes replay behavior. No rows expire automatically.
+- By default `Open` creates `protoflow_command_scopes` and `protoflow_commands`. To require existing tables, apply `journal.SchemaSQL()` first and set `journal.Config.RequireSchema`. Plan migrations, permissions, capacity, encryption and data retention before production use. Keys are hashed. Request data and decisions remain in SQL. Removing idempotency history changes replay behavior. No rows expire automatically.
 - Treat the topic as a versioned namespace. Keep JSON names and meanings compatible across every writer and reader. Changed object field order is safe. Arrays retain order. For an incompatible command or projection, drain and migrate existing rows or use a new versioned topic. Test with saved data from the old version.
 
 [Read the HTTP workflow](http-to-events.md) · [Service lifecycle](configuration/README.md#service-lifecycle) · [Contributing](../CONTRIBUTING.md)

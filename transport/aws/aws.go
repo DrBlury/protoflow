@@ -4,7 +4,6 @@ package aws
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/url"
 	"strings"
 
@@ -16,8 +15,9 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	amazonsns "github.com/aws/aws-sdk-go-v2/service/sns"
 	amazonsqs "github.com/aws/aws-sdk-go-v2/service/sqs"
-	smithyendpoints "github.com/aws/smithy-go/endpoints"
+	"github.com/aws/smithy-go"
 
+	"github.com/drblury/protoflow/internal/awssettings"
 	"github.com/drblury/protoflow/transport"
 )
 
@@ -85,6 +85,10 @@ func Capabilities() transport.Capabilities {
 }
 
 func createAWSConfig(ctx context.Context, cfg transport.Config, logger watermill.LoggerAdapter) (*aws.Config, error) {
+	endpoint, err := awsEndpointURL(cfg)
+	if err != nil {
+		return nil, err
+	}
 	var opts []func(*awsconfig.LoadOptions) error
 
 	if cfg != nil {
@@ -96,7 +100,10 @@ func createAWSConfig(ctx context.Context, cfg transport.Config, logger watermill
 			logger.Info("Setting AWS region from config", watermill.LogFields{"region": region})
 			opts = append(opts, awsconfig.WithRegion(region))
 		}
-		if accessKey != "" && secretKey != "" {
+		if err := awssettings.StaticKeys(accessKey, secretKey); err != nil {
+			return nil, err
+		}
+		if accessKey != "" {
 			logger.Info("Using static AWS credentials from config", watermill.LogFields{})
 			opts = append(opts, awsconfig.WithCredentialsProvider(staticCredentialsProvider(accessKey, secretKey)))
 		}
@@ -117,6 +124,9 @@ func createAWSConfig(ctx context.Context, cfg transport.Config, logger watermill
 		awsCfg.Region = cfg.GetAWSRegion()
 	}
 
+	if endpoint != nil {
+		awsCfg.BaseEndpoint = aws.String(endpoint.String())
+	}
 	return &awsCfg, nil
 }
 
@@ -132,12 +142,13 @@ func createPublisher(cfg transport.Config, logger watermill.LoggerAdapter, awsCf
 		return nil, err
 	}
 
-	publisherConfig, err := buildPublisherConfig(cfg, awsCfg, topicResolver, logger)
-	if err != nil {
-		return nil, err
-	}
-
-	return PublisherFactory(publisherConfig, logger)
+	snsOpts, _ := endpointOptions(cfg, awsCfg)
+	return PublisherFactory(sns.PublisherConfig{
+		TopicResolver: topicResolver,
+		AWSConfig:     *awsCfg,
+		OptFns:        snsOpts,
+		Marshaler:     sns.DefaultMarshalerUnmarshaler{},
+	}, logger)
 }
 
 func makeSqsQueueNameGenerator() func(context.Context, sns.TopicArn) (string, error) {
@@ -157,13 +168,7 @@ func createSubscriber(cfg transport.Config, logger watermill.LoggerAdapter, awsC
 		return nil, err
 	}
 
-	var snsOpts []func(*amazonsns.Options)
-	var sqsOpts []func(*amazonsqs.Options)
-	snsOpts, sqsOpts, err = addEndpointResolver(cfg, awsCfg, snsOpts, sqsOpts)
-	if err != nil {
-		return nil, err
-	}
-
+	snsOpts, sqsOpts := endpointOptions(cfg, awsCfg)
 	subscriberConfig := sns.SubscriberConfig{
 		AWSConfig:            *awsCfg,
 		OptFns:               snsOpts,
@@ -176,38 +181,38 @@ func createSubscriber(cfg transport.Config, logger watermill.LoggerAdapter, awsC
 		sqs.SubscriberConfig{
 			AWSConfig: *awsCfg,
 			OptFns:    sqsOpts,
+			QueueUrlResolver: queueResolver{
+				sqs.NewGetQueueUrlByNameUrlResolver(sqs.GetQueueUrlByNameUrlResolverConfig{}),
+			},
 		},
 		logger,
 	)
 }
 
-func addEndpointResolver(cfg transport.Config, awsCfg *aws.Config, snsOpts []func(*amazonsns.Options), sqsOpts []func(*amazonsqs.Options)) ([]func(*amazonsns.Options), []func(*amazonsqs.Options), error) {
-	if hasCustomEndpoint(awsCfg) {
-		endpoint, err := awsEndpointURL(cfg)
-		if err != nil {
-			return nil, nil, err
-		}
-		parsedURL, err := url.Parse(*awsCfg.BaseEndpoint)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to parse BaseEndpoint: %w", err)
-		}
-		_ = endpoint // For consistency with the original code
-		snsOpts = []func(*amazonsns.Options){
-			amazonsns.WithEndpointResolverV2(sns.OverrideEndpointResolver{
-				Endpoint: smithyendpoints.Endpoint{
-					URI: *parsedURL,
-				},
-			}),
-		}
-		sqsOpts = []func(*amazonsqs.Options){
-			amazonsqs.WithEndpointResolverV2(sqs.OverrideEndpointResolver{
-				Endpoint: smithyendpoints.Endpoint{
-					URI: *parsedURL,
-				},
-			}),
-		}
+// Watermill already handles the SDK's typed QueueDoesNotExist error. Some
+// SQS-compatible endpoints return the older error code as a generic API
+// error. Only translate that exact code so failed lookups (including missing
+// permissions) cannot be mistaken for permission to create a new queue.
+type queueResolver struct{ sqs.QueueUrlResolver }
+
+func (r queueResolver) ResolveQueueUrl(ctx context.Context, p sqs.ResolveQueueUrlParams) (sqs.QueueUrlResolverResult, error) {
+	result, err := r.QueueUrlResolver.ResolveQueueUrl(ctx, p)
+	var apiError smithy.APIError
+	if errors.As(err, &apiError) && apiError.ErrorCode() == "AWS.SimpleQueueService.NonExistentQueue" {
+		return sqs.QueueUrlResolverResult{QueueName: sqs.QueueName(p.Topic), Exists: aws.Bool(false)}, nil
 	}
-	return snsOpts, sqsOpts, nil
+	return result, err
+}
+
+// The SDK applies per-service endpoint settings after reading aws.Config.
+// Give an explicit Protoflow endpoint final precedence for both SNS clients
+// and SQS. With no override, leave endpoint resolution entirely to the SDK.
+func endpointOptions(cfg transport.Config, awsCfg *aws.Config) ([]func(*amazonsns.Options), []func(*amazonsqs.Options)) {
+	if cfg == nil || cfg.GetAWSEndpoint() == "" {
+		return nil, nil
+	}
+	return []func(*amazonsns.Options){func(o *amazonsns.Options) { o.BaseEndpoint = awsCfg.BaseEndpoint }},
+		[]func(*amazonsqs.Options){func(o *amazonsqs.Options) { o.BaseEndpoint = awsCfg.BaseEndpoint }}
 }
 
 func resolveAccountAndRegion(cfg transport.Config, logger watermill.LoggerAdapter, fallbackRegion string) (string, string) {
@@ -251,41 +256,11 @@ func createTopicResolver(accountID, region string, logger watermill.LoggerAdapte
 	return topicResolver, nil
 }
 
-func buildPublisherConfig(cfg transport.Config, awsCfg *aws.Config, topicResolver sns.TopicResolver, logger watermill.LoggerAdapter) (sns.PublisherConfig, error) {
-	endpoint, err := awsEndpointURL(cfg)
-	if err != nil {
-		logger.Error("Failed to parse AWS endpoint", err, watermill.LogFields{"endpoint": cfg.GetAWSEndpoint()})
-		return sns.PublisherConfig{}, err
-	}
-
-	publisherConfig := sns.PublisherConfig{
-		TopicResolver: topicResolver,
-		AWSConfig:     *awsCfg,
-		Marshaler:     sns.DefaultMarshalerUnmarshaler{},
-	}
-
-	if endpoint != nil {
-		endpointStr := endpoint.String()
-		publisherConfig.OptFns = []func(*amazonsns.Options){
-			func(o *amazonsns.Options) {
-				o.BaseEndpoint = aws.String(endpointStr)
-			},
-		}
-	}
-
-	return publisherConfig, nil
-}
-
 func awsEndpointURL(cfg transport.Config) (*url.URL, error) {
-	if cfg == nil || cfg.GetAWSEndpoint() == "" {
+	if cfg == nil {
 		return nil, nil
 	}
-
-	parsedURL, err := url.Parse(cfg.GetAWSEndpoint())
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse AWS endpoint: %w", err)
-	}
-	return parsedURL, nil
+	return awssettings.Endpoint(cfg.GetAWSEndpoint())
 }
 
 func safeAWSRegion(cfg *aws.Config) string {

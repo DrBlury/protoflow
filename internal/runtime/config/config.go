@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/drblury/protoflow/internal/awssettings"
 	"github.com/drblury/protoflow/transport"
 	"github.com/drblury/protoflow/transport/postgres"
 )
@@ -88,8 +89,8 @@ type Config struct {
 	AWSAccountID       string
 	AWSAccessKeyID     string
 	AWSSecretAccessKey string
-	// AWSEndpoint optionally points to a custom endpoint (for example, LocalStack
-	// in local development).
+	// AWSEndpoint overrides SNS and SQS with the same HTTP(S) URL. For a
+	// local emulator, also supply a pair of disposable test credentials.
 	AWSEndpoint string
 
 	// RetryMiddleware tuning. Zero values fall back to library defaults.
@@ -270,11 +271,22 @@ func (c *Config) validateTransport() []error {
 			return []error{err}
 		}
 	case "aws":
-		if c.AWSRegion == "" {
-			return []error{errors.New("aws: region is required")}
-		}
+		return c.validateAWS()
 	}
 	// http, io, channel, gochannel, "", and custom transports have no required config
+	return nil
+}
+
+func (c *Config) validateAWS() []error {
+	if c.AWSRegion == "" {
+		return []error{errors.New("aws: region is required")}
+	}
+	if err := awssettings.StaticKeys(c.AWSAccessKeyID, c.AWSSecretAccessKey); err != nil {
+		return []error{err}
+	}
+	if _, err := awssettings.Endpoint(c.AWSEndpoint); err != nil {
+		return []error{err}
+	}
 	return nil
 }
 

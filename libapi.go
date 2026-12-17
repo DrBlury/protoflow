@@ -260,7 +260,7 @@ const (
 	// ExtDeadLetter indicates the event has been moved to DLQ.
 	ExtDeadLetter = ce.ExtDeadLetter
 
-	// ExtTraceID is the distributed trace ID (W3C traceparent compatible).
+	// ExtTraceID stores the trace ID supplied by the publisher.
 	ExtTraceID = ce.ExtTraceID
 
 	// ExtParentID is the parent span ID for trace correlation.

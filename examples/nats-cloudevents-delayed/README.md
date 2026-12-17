@@ -1,147 +1,35 @@
-# NATS JetStream CloudEvents Example
+# Delayed CloudEvents on NATS JetStream
 
-This example demonstrates protoflow's CloudEvents integration with NATS JetStream, including:
+Watch one payment retry, one delayed notification and one failed order in the [example worker](main.go). Use an isolated server. The worker creates a stream and durable consumer state. Reusing an existing server can deliver retained messages or conflict with earlier settings.
 
-- **CloudEvents v1.0 Compliance**: Standard event format with protoflow extensions
-- **Delayed Message Delivery**: Schedule events for future processing
-- **Automatic Retries**: Exponential backoff with configurable max attempts
-- **Dead Letter Queue**: Automatic routing of failed messages
-- **Tracing Context**: Propagation across service boundaries
+## Run locally
 
-## Quick Start
+From the repository root with Go 1.26 or newer and Docker, start a temporary JetStream server on an available loopback port. The subshell stops this container when you exit the example.
 
-### 1. Start NATS JetStream
-
-```bash
-docker-compose up -d
-```
-
-### 2. Run the Example
-
-```bash
-go run main.go
-```
-
-### 3. What Happens
-
-1. **order.created** event is published and processed
-2. Handler responds by publishing a **payment.initiated** event
-3. Payment handler simulates failures and retries with explicit delays
-4. **notification.scheduled** event is published with a 5-second delay
-5. **order.problematic** event is published and eventually sent to DLQ
-
-## CloudEvents Format
-
-Events follow the [CloudEvents v1.0 specification](https://github.com/cloudevents/spec/blob/v1.0/spec.md):
-
-```json
-{
-  "specversion": "1.0",
-  "type": "order.created",
-  "source": "api-gateway",
-  "id": "01HX...",
-  "time": "2024-01-15T10:30:00Z",
-  "datacontenttype": "application/json",
-  "data": {
-    "order_id": "ORD-001",
-    "customer_id": "CUST-123",
-    "amount": 99.99,
-    "currency": "USD"
-  },
-  "pf_attempt": 1,
-  "pf_max_attempts": 3,
-  "pf_trace_id": "trace-xyz-789",
-  "pf_correlation_id": "req-abc-123"
-}
-```
-
-## Protoflow Extensions
-
-| Extension | Type | Description |
-|-----------|------|-------------|
-| `pf_attempt` | int | Current retry attempt (1-based) |
-| `pf_max_attempts` | int | Maximum retry attempts allowed |
-| `pf_next_attempt_at` | RFC3339 | Scheduled time for next retry |
-| `pf_dead_letter` | bool | Whether event is in DLQ |
-| `pf_trace_id` | string | W3C trace ID |
-| `pf_parent_id` | string | Parent span ID |
-| `pf_delay_ms` | int64 | Delay before processing (ms) |
-| `pf_correlation_id` | string | Request correlation ID |
-
-## Handler Return Semantics
-
-```go
-// Acknowledge (success)
-return nil
-
-// Retry with default delay
-return protoflow.ErrRetry
-
-// Retry after specific delay
-return protoflow.ErrRetryAfter(5*time.Second, nil)
-
-// Send to DLQ immediately
-return protoflow.ErrDeadLetter
-
-// Send to DLQ with reason
-return protoflow.ErrDeadLetterWithReason("validation failed", originalErr)
-```
-
-## API Examples
-
-### Publishing Events
-
-```go
-// Create and publish a CloudEvent
-evt := protoflow.NewCloudEvent("order.created", "my-service", orderData)
-protoflow.SetCorrelationID(&evt, "request-123")
-err := svc.PublishEvent(ctx, evt)
-
-// Publish with delay
-err := svc.PublishEventAfter(ctx, evt, 5*time.Minute)
-
-// Convenience API
-err := svc.PublishData(ctx, "order.created", "my-service", orderData,
-    protoflow.WithCorrelationID("request-123"),
-    protoflow.WithSubject("orders/ORD-001"),
+```sh
+(
+  set -e
+  broker=$(docker run --rm -d -p 127.0.0.1::4222 nats:2.11-alpine -js)
+  trap 'docker stop "$broker" >/dev/null' EXIT
+  export NATS_URL="nats://$(docker port "$broker" 4222/tcp)"
+  go run ./examples/nats-cloudevents-delayed
 )
 ```
 
-### Consuming Events
+For an existing test server, set `NATS_URL` and run `go run ./examples/nats-cloudevents-delayed`. The default is `nats://localhost:4222`. Enable JetStream and allow stream and consumer setup.
 
-```go
-err := svc.ConsumeEvents("order.created", func(ctx context.Context, evt protoflow.Event) error {
-    // Access event metadata
-    log.Printf("Event ID: %s, Type: %s", evt.ID, evt.Type)
+## Read the log
 
-    // Access protoflow extensions
-    attempt := protoflow.GetAttempt(evt)
-    traceID := protoflow.GetTraceID(evt)
+The handlers run concurrently. Wait until you see **Processing scheduled notification**, then use Ctrl+C to stop.
 
-    // Parse data
-    var order OrderData
-    // ... unmarshal evt.Data
+| Event | Expected behavior |
+| --- | --- |
+| `order.created` | The handler reads the order, then publishes `payment.initiated`. |
+| `payment.initiated` | Attempt one requests a two-second delay. Attempt two logs **Payment processed successfully**. Compare the event ID across attempts and the two transport message IDs. |
+| `order.problematic` | The first attempt returns a retry error. On the second attempt the handler requests dead-letter forwarding. Look for `order.problematic.dead` in the log. |
+| `notification.scheduled` | A five-second initial delay appears as `delay_ms=5000`. Delivery can take longer. |
+| `order.updated` | The example publishes through `PublishData`. It registers no consumer for this topic. |
 
-    return nil // Acknowledge
-})
-```
+The example also registers no consumer for `order.problematic.dead`. That topic is separate from the configured poison topic `protoflow.dlq` and from [native SQL replay](../../docs/operations.md). The example copies tracing fields between events. It does not configure a trace exporter.
 
-## Transport Capabilities
-
-Check what the transport supports at runtime:
-
-```go
-caps := svc.GetTransportCapabilities()
-if caps.SupportsDelay {
-    // Use native delayed delivery
-}
-if caps.SupportsNativeDLQ {
-    // Transport handles DLQ routing
-}
-```
-
-## Cleanup
-
-```bash
-docker-compose down -v
-```
+See [JetStream settings](../../docs/configuration/README.md#nats-jetstream), [delay semantics](../../docs/roadmap-delayed-delivery.md), [CloudEvents failures](../../docs/cloudevents-model.md) and [OpenTelemetry](../../docs/otel-tracing.md).

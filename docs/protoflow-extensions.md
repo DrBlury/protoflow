@@ -1,253 +1,48 @@
-# Protoflow CloudEvents Extensions
+# Protoflow CloudEvents extensions
 
-Protoflow defines a set of CloudEvents extension attributes (prefixed with `pf_`) to express reliability semantics across different transport backends.
+These are application conventions used by [Protoflow's CloudEvents handlers](cloudevents-model.md). Extensions appear beside the core fields in JSON. A receiver with different extension naming rules may reject them. Agree on a mapping with external consumers and test a wire sample first.
 
-## Extension Reference
+## Attempts and failure details
 
-| Extension | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `pf_attempt` | int | 0 | Current retry attempt number (1-based) |
-| `pf_max_attempts` | int | 3 | Maximum retry attempts allowed |
-| `pf_next_attempt_at` | RFC3339/unix | - | Scheduled time for next retry |
-| `pf_dead_letter` | bool | false | Event has been moved to DLQ |
-| `pf_trace_id` | string | - | Distributed trace ID (W3C compatible) |
-| `pf_parent_id` | string | - | Parent span ID for trace correlation |
-| `pf_delay_ms` | int64 | 0 | Delay before processing (milliseconds) |
-| `pf_event_version` | string | - | Optional event schema version |
-| `pf_original_topic` | string | - | Original topic before DLQ routing |
-| `pf_error_message` | string | - | Last error message (DLQ events) |
-| `pf_correlation_id` | string | - | Request correlation identifier |
+| JSON field | Meaning | Public helpers |
+| --- | --- | --- |
+| `pf_attempt` | Current handler attempt. Starts at zero when absent and increments before the handler runs. | `GetAttempt`, `SetAttempt`, `IncrementAttempt` |
+| `pf_max_attempts` | Event limit, including the first call. Omitted or zero defaults to three. A positive registration override wins. | `GetMaxAttempts`, `SetMaxAttempts`, `WithMaxAttempts` |
+| `pf_next_attempt_at` | Informational timestamp. The setter writes RFC3339. A timestamp alone does not schedule work. | `GetNextAttemptAt`, `SetNextAttemptAt`, `SetNextAttemptAfter` |
+| `pf_dead_letter` | Marks a forwarded dead letter to prevent another automatic `.dead` suffix. | `IsDeadLetter`, `SetDeadLetter` |
+| `pf_original_topic` | Registered event type that sent the dead letter. | `GetOriginalTopic`, `SetOriginalTopic` |
+| `pf_error_message` | Error text included in the forwarded event. Use a safe reason without credentials or personal data. | `GetErrorMessage`, `SetErrorMessage` |
 
-[Transactional PostgreSQL handlers](transactional-workers.md) roll back on handler errors and use native SQL delivery counts and dead letters. An envelope’s retry hints do not override that policy.
+`PrepareForRetry` increments the counter and sets the next-attempt timestamp. `PrepareForDLQ` sets the flag, original topic and, for a non-nil error, its text. Both mutate an event in memory. Neither publishes. Let the built-in handler manage the count when using its [retry policy](cloudevents-model.md#decide-what-a-failure-means). Native PostgreSQL transactional retries and SQL dead letters have a separate delivery policy.
 
-## Retry Extensions
+## pf_delay_ms
 
-### pf_attempt
-
-Current retry attempt number, starting from 1 on first processing.
+`SetDelay` converts a Go duration to whole milliseconds. `SetDelayMs` writes a millisecond value directly. Read it with `GetDelay` or `GetDelayMs`. A positive duration below one millisecond becomes zero.
 
 ```go
-// Get current attempt
-attempt := protoflow.GetAttempt(evt)
-
-// Set attempt (typically done by middleware)
-protoflow.SetAttempt(&evt, 2)
-
-// Increment and get new value
-newAttempt := protoflow.IncrementAttempt(&evt)
-```
-
-### pf_max_attempts
-
-Maximum number of retry attempts before sending to DLQ.
-
-```go
-// Get max attempts (returns default if not set)
-maxAttempts := protoflow.GetMaxAttempts(evt) // Default: 3
-
-// Set max attempts
-protoflow.SetMaxAttempts(&evt, 5)
-
-// Check if exceeded
-if protoflow.ExceedsMaxAttempts(evt) {
-    // Send to DLQ
+func remind(ctx context.Context, svc *protoflow.Service) error {
+    evt := protoflow.NewCloudEvent("orders.reminder", "/orders",
+        map[string]string{"id": "A-1042"})
+    protoflow.SetDelay(&evt, 5*time.Minute)
+    return svc.PublishEvent(ctx, evt)
 }
 ```
 
-### pf_next_attempt_at
+The publisher also sets `protoflow_delay` metadata for a positive delay so the native SQL transports can parse a duration. JetStream uses decimal milliseconds. A successful publish can lead to immediate processing on another adapter. See [delayed delivery](roadmap-delayed-delivery.md) and [cancellable PostgreSQL timers](workflows.md).
 
-A timestamp a consumer can inspect. Setting this attribute alone does not move a PostgreSQL row’s `available_at` time. Use [the delay extension](#pf_delay_ms) when publishing to a supported adapter.
+## Correlation and versioning
 
-```go
-// Get next attempt time
-nextTime := protoflow.GetNextAttemptAt(evt)
+| JSON field | Use |
+| --- | --- |
+| `pf_correlation_id` | Request identity. `WithCorrelationID` sets an explicit value on `PublishData`. `GetCorrelationID` and `SetCorrelationID` work on events. |
+| `pf_trace_id`, `pf_parent_id` | Application tracing strings. `WithTracing` sets both. `CopyTracingContext` copies nonempty tracing and correlation values to a destination event. [OpenTelemetry propagation](otel-tracing.md) requires separate wiring. |
+| `pf_event_version` | Application payload version via `GetEventVersion` and `SetEventVersion`. The envelope's `specversion` stays `1.0`. Your application enforces compatibility. |
+| `protoflow_route_id` | Identity for a routed result. Read with `event.GetExtensionString(protoflow.MetadataKeyRouteID)`. Preserve stable result order across retries. See [routing](handlers/routing.md#retries-and-observability). |
 
-// Set absolute time
-protoflow.SetNextAttemptAt(&evt, time.Now().Add(5*time.Minute))
+## Add application fields safely
 
-// Set relative delay
-protoflow.SetNextAttemptAfter(&evt, 30*time.Second)
-```
+Use `evt = evt.WithExtension("region", "eu")` or `protoflow.WithExtension("region", "eu")` as a `PublishData` option. Use simple JSON values. Nested values remain shared by shallow copies. Choose keys that do not collide with `pf_*`, `protoflow_*` or transport metadata.
 
-## Dead Letter Extensions
+The [encoder](../internal/runtime/cloudevents/event.go) rejects extension names equal to core fields such as `id`, `source`, `subject` and `data`, and mirrored metadata keys such as `ce_id` and `ce_type`. Check validation and publish errors. Treat incoming extensions as producer-supplied values. A correlation ID, attempt count or route ID alone proves neither permission nor delivery.
 
-### pf_dead_letter
-
-Boolean flag indicating the event has been moved to a dead letter queue.
-
-```go
-// Check if dead-lettered
-if protoflow.IsDeadLetter(evt) {
-    // Handle DLQ event
-}
-
-// Mark as dead-lettered
-protoflow.SetDeadLetter(&evt, true)
-```
-
-### pf_original_topic
-
-Stores the original topic/event type when an event is moved to DLQ.
-
-```go
-// Get original topic
-originalTopic := protoflow.GetOriginalTopic(evt)
-
-// Set original topic
-protoflow.SetOriginalTopic(&evt, "order.created")
-```
-
-### pf_error_message
-
-Last error message when an event failed processing.
-
-```go
-// Get error message
-errMsg := protoflow.GetErrorMessage(evt)
-
-// Set error message
-protoflow.SetErrorMessage(&evt, "payment gateway timeout")
-```
-
-## Tracing Extensions
-
-### pf_trace_id
-
-Distributed trace identifier, compatible with W3C Trace Context.
-
-```go
-// Get trace ID
-traceID := protoflow.GetTraceID(evt)
-
-// Set trace ID
-protoflow.SetTraceID(&evt, "0af7651916cd43dd8448eb211c80319c")
-```
-
-### pf_parent_id
-
-Parent span ID for trace correlation across services.
-
-```go
-// Get parent ID
-parentID := protoflow.GetParentID(evt)
-
-// Set parent ID
-protoflow.SetParentID(&evt, "b7ad6b7169203331")
-```
-
-### pf_correlation_id
-
-Request correlation identifier for tracking requests across service boundaries.
-
-```go
-// Get correlation ID
-correlationID := protoflow.GetCorrelationID(evt)
-
-// Set correlation ID
-protoflow.SetCorrelationID(&evt, "req-abc-123")
-```
-
-## Delay Extensions
-
-### pf_delay_ms
-
-Requested delay in whole milliseconds. `SetDelay` truncates fractional milliseconds. Check [the active adapter](roadmap-delayed-delivery.md#current-status) before relying on this hint.
-
-```go
-// Get delay in milliseconds
-delayMs := protoflow.GetDelayMs(evt)
-
-// Set delay in milliseconds
-protoflow.SetDelayMs(&evt, 5000) // 5 seconds
-
-// Get as time.Duration
-delay := protoflow.GetDelay(evt)
-
-// Set from time.Duration
-protoflow.SetDelay(&evt, 5*time.Minute)
-```
-
-## Version Extensions
-
-### pf_event_version
-
-Optional version number for the event schema.
-
-```go
-// Get event version
-version := protoflow.GetEventVersion(evt)
-
-// Set event version
-protoflow.SetEventVersion(&evt, "2.0")
-```
-
-## Helper Functions
-
-### PrepareForRetry
-
-Prepares an event for retry by incrementing attempt counter and setting next attempt time.
-
-```go
-protoflow.PrepareForRetry(&evt, 30*time.Second)
-// Equivalent to:
-// protoflow.IncrementAttempt(&evt)
-// protoflow.SetNextAttemptAfter(&evt, 30*time.Second)
-```
-
-### PrepareForDLQ
-
-Prepares an event for dead letter queue routing.
-
-```go
-protoflow.PrepareForDLQ(&evt, "order.created", err)
-// Sets:
-// - pf_dead_letter = true
-// - pf_original_topic = "order.created"
-// - pf_error_message = err.Error()
-```
-
-### DLQTopic
-
-Returns the dead letter queue topic name for an event type.
-
-```go
-dlqTopic := protoflow.DLQTopic("order.created")
-// Returns: "order.created.dead"
-```
-
-### CopyTracingContext
-
-Copies tracing extensions from source to destination event.
-
-```go
-protoflow.CopyTracingContext(srcEvt, &dstEvt)
-// Copies: pf_trace_id, pf_parent_id, pf_correlation_id
-```
-
-## Example Event with Extensions
-
-```json
-{
-  "specversion": "1.0",
-  "type": "order.created",
-  "source": "order-service",
-  "id": "01HX7QDXKS8MN4VKXQJF3J6YRP",
-  "time": "2024-01-15T10:30:00Z",
-  "data": {
-    "order_id": "ORD-001"
-  },
-  "pf_attempt": 2,
-  "pf_max_attempts": 5,
-  "pf_next_attempt_at": "2024-01-15T10:31:00Z",
-  "pf_trace_id": "0af7651916cd43dd8448eb211c80319c",
-  "pf_parent_id": "b7ad6b7169203331",
-  "pf_correlation_id": "req-abc-123",
-  "pf_delay_ms": 5000
-}
-```
-
-## Transport Considerations
-
-For a positive whole-millisecond delay, [the CloudEvents publisher](../internal/runtime/cloudevents_api.go) writes both decimal `pf_delay_ms` and a Go duration in `protoflow_delay`. JetStream uses the first field. PostgreSQL and SQLite use the second to compute `available_at`. Other adapters may deliver the event immediately. [Check transport behavior](roadmap-delayed-delivery.md) before depending on a deadline.
-
-The [operations API](operations.md#recover-a-delivery) works with native SQL dead letters. A CloudEvent sent to a `.dead` topic needs a consumer for that topic. Use [the transport guide](transport-capabilities.md) to distinguish broker features, registered flags and application recovery.
+See the [extension helpers](../internal/runtime/cloudevents/extensions.go) and [public exports](../libapi.go).

@@ -1,6 +1,6 @@
 # Independent subscriptions, joins and deadlines
 
-Use these features with [transactional PostgreSQL workers](transactional-workers.md). They share the queue database and require no extra scheduler. Keep the clock scope and subscription names stable across replicas and releases.
+Use these features with [transactional PostgreSQL workers](transactional-workers.md). They share the queue database. A registered Protoflow worker must service the workflow clock for joins and timers. Keep the clock scope and subscription names stable across replicas and releases.
 
 | What should happen | Use |
 | --- | --- |
@@ -33,7 +33,7 @@ Use up to 64 names per source. A name starts with a lowercase ASCII letter and c
 
 Call `flow, err := svc.RegisterWorkflows("escrow")` once before starting the service. Check the error. This registers `pf.clock.escrow`. Include that input when scaling on due messages. Configure the same scope on API and worker replicas. A worker must eventually run to emit a scheduled result. Keep downstream handlers registered for both outcomes.
 
-Create the join before dispatching its requests. Here `ctx` is the context from an authenticated `PostgresRequest` or transactional handler. The join, marker and two requests commit together. Use a stable tenant-scoped operation ID and absolute deadline.
+Create the join before dispatching its requests. Here `ctx` comes from a transactional handler or the callback you pass to `PostgresRequest` after authenticating the caller. The join, marker and two requests commit together. Use a stable tenant-scoped operation ID and absolute deadline.
 
 ```go
 _, err := flow.StartJoin(ctx, protoflow.JoinPlan{

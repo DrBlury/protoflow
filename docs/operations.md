@@ -4,7 +4,7 @@ Start with the correlation ID returned by the application that accepted the work
 
 For a team running PostgreSQL, start with [individual sign-in, topic permissions and the audit log](operations-access.md). If a pod died before it acknowledged a message, inspect [Interruptions](#review-an-interrupted-delivery) first. A pending delivery may still finish.
 
-Try the [parcel service](../examples/operations/main.go) with `go run ./examples/operations`. It binds to loopback, uses a disposable SQLite queue and deliberately fails the first label. Open the printed address, unlock the console with the token in the private file and look for `labels.print` under **Dead letters**. Replay it and follow the recovered delivery. Stopping the demo removes its temporary storage.
+Try the [parcel service](../examples/operations/main.go) with `go run ./examples/operations`. It binds to loopback, uses a disposable SQLite queue and deliberately fails the first label. Open the printed address. Unlock the console with the token from the private file or the `PROTOFLOW_OPERATIONS_TOKEN` you supplied. Look for `labels.print` under **Dead letters**. Replay it and follow the recovered delivery. Normal shutdown removes the temporary storage.
 
 ## Enable the console
 
@@ -47,7 +47,7 @@ Generate a fresh random value for each role, for example with `openssl rand -hex
 
 The page and any guide text are public on this listener. In token-only mode `GET /api/handlers` is also public, including counters and dependency health. [OIDC](operations-access.md) limits the summary to authorized inputs, hides dependencies and returns an empty list to anonymous clients. The `X-Protoflow-Operations` response header reports `off`, `flow` or `queues`. The dashboard uses this hint to avoid prompting for credentials on disabled views. All protected routes check permissions independently. Restrict the listener and use a TLS reverse proxy that preserves `Host` for remote access. Browser clients must use the same origin. `WebUICORSAllowedOrigins` applies only to the public summary.
 
-Built-in operations routes accept a single `Authorization: Bearer <token>` header and an empty request body. The console can also authenticate through OIDC when enabled. Keep tokens out of URLs, page source, logs and browser storage.
+For the built-in queue and trace routes, bearer clients send a single `Authorization: Bearer <token>` header and an empty request body. The console can also use [OIDC sessions](operations-access.md#session-lifetime-and-revocation). Keep tokens out of URLs, page source, logs and browser storage.
 
 ## Help a new operator get started
 
@@ -99,9 +99,9 @@ External producers that bypass the service should set `correlation_id` in the me
 
 A successful publication means the transport accepted the call. A handler can still fail later. A synchronous transport can finish processing before the initial publish returns. Processing reflects the outer middleware result, so retries inside that chain appear as one completion. Fan-out records each actual destination separately.
 
-By default each process retains its latest 512 completions in memory. Restarting clears the trace. Query the replica that handled the request. The feed excludes payloads, arbitrary metadata and raw failures. Keep credentials and personal information out of names, topics and IDs. Identifiers longer than 256 bytes or outside visible ASCII are omitted.
+With operations enabled outside transactional PostgreSQL, each process retains its latest 512 completions in memory. Restarting clears the trace. Query the replica that handled the request. The feed excludes payloads, arbitrary metadata and raw failures. Keep credentials and personal information out of names, topics and IDs. Identifiers longer than 256 bytes or outside visible ASCII are omitted.
 
-For [transactional PostgreSQL workers](transactional-workers.md), `shared: true` indicates a database window of roughly 65,536 event IDs. The correlation filter runs before the 512-row page limit. The optional `instance` field identifies the replica. IDs are database sequence numbers. Commit and observation order can differ between replicas. Success records for handlers and their queued outputs commit together. Failed attempts, standalone publish observations and manual replay markers are best effort. A redelivery of an already committed input does not add a second successful handler record.
+For [transactional PostgreSQL workers](transactional-workers.md), enable `OperationsHistory` on replicas that have no operations credentials. The response field `shared: true` indicates a database window of roughly 65,536 event IDs. The correlation filter runs before the 512-row page limit. The optional `instance` field identifies the replica. IDs are database sequence numbers. Commit and observation order can differ between replicas. Success records for handlers and their queued outputs commit together. Failed attempts, standalone publish observations and manual replay markers are best effort. A redelivery of an already committed input does not add a second successful handler record.
 
 ## Review an interrupted delivery
 
@@ -124,7 +124,7 @@ The native dead-letter queue belongs to the **event transport**. Using SQLite or
 
 For native SQL queues, **Dead letters** opens the first topic with work. Select a queue in the summary to switch topics. Refreshes preserve your selection even when another operator empties the queue.
 
-When `dlq_summary` is true, use `GET /api/dlq/summary` with either role and no parameters. One grouped read returns the registered input topics with a total across those queues, including zero counts. For example, a two-topic service might return
+When `dlq_summary` is true, use `GET /api/dlq/summary` with either role and no parameters. One grouped read returns the authorized registered input topics with a total across those queues, including zero counts. For example, a two-topic service might return
 
 ```json
 {"items":[{"topic":"labels.print","count":1},{"topic":"shipments.audit","count":0}],"total":1}
@@ -155,11 +155,11 @@ Use `ReplayDeadLetter` or the protected HTTP route to preserve identity on eithe
 
 ### Find one delivery
 
-An HTTP request can create several messages. When all you have is the request ID, select **Correlation ID**, paste the ID and choose **Find across topics**. One read checks every input registered on the shared SQLite or PostgreSQL transport. This also works after a restart if the service reconnects to the same queue database. A new search keeps the current topic if it matches, otherwise it opens the first matching queue. Select another topic to inspect its deliveries without changing the filter.
+An HTTP request can create several messages. When all you have is the request ID, select **Correlation ID**, paste the ID and choose **Find across topics**. One read checks every authorized input registered on the shared SQLite or PostgreSQL transport. This also works after a restart if the service reconnects to the same queue database. A new search keeps the current topic if it matches, otherwise it opens the first matching queue. Select another topic to inspect its deliveries without changing the filter.
 
 Use **Message ID** to isolate one branch or **Queue ID** for one numbered entry. **Clear** restores the full counts. From a request timeline in **Live flow**, use **Check all queues**. From a single failed event, **Find in dead letters** opens that topic and searches for its message ID. A failed handler may still be retrying or the delivery may already have moved.
 
-A result of **No matching deliveries** only applies to the submitted identifier on the registered queues. Clear the search to check for other pending work.
+A result of **No matching deliveries** only applies to the submitted identifier on the registered queues you can read. Clear the search to check for other pending work.
 
 [![Searching four registered queues by correlation ID with a read-only token](../assets/queue-lookup.png)](../assets/queue-lookup.png)
 
@@ -170,8 +170,8 @@ For other clients, `dlq_review: true` in `GET /api/events` indicates support for
 When `GET /api/events` reports `dlq_search: true`, find the relevant topics before requesting rows. The example uses the read token on a local listener. Use its configured port and one complete identifier.
 
 ```sh
-curl --fail --silent --show-error --get \
-  -H "Authorization: Bearer $PROTOFLOW_OPERATIONS_READ_TOKEN" \
+printf 'Authorization: Bearer %s\n' "$PROTOFLOW_OPERATIONS_READ_TOKEN" | \
+  curl --fail --silent --show-error --get --header @- \
   --data-urlencode "correlation_id=parcel-1001" \
   http://127.0.0.1:8081/api/dlq/summary
 ```
@@ -186,7 +186,7 @@ Check the returned filter before treating counts as matches. Fetch each desired 
 
 ### Confirm the reviewed delivery
 
-New native SQL services return a 64-character `revision` on rows with displayable identifiers. The dashboard sends it with the operator’s replay request. A manual client should do the same, using the current row’s values for `QUEUE_ID`, `TOPIC` and `REVISION`. Supply the operator credential separately. The following request moves one real delivery.
+Native SQL services return a 64-character `revision` on rows with displayable identifiers. The dashboard sends it with the operator’s replay request. A manual client should do the same, using the current row’s values for `QUEUE_ID`, `TOPIC` and `REVISION`. Supply the operator credential separately. The following request moves one real delivery.
 
 ```sh
 printf 'Authorization: Bearer %s\n' "$PROTOFLOW_OPERATIONS_TOKEN" | \
@@ -208,6 +208,6 @@ SQLite and PostgreSQL workers renew an active delivery every third of the lease 
 
 Watch the handler context for cancellation when ownership is lost. A stalled worker can still have completed an external write before it learned about the takeover. Keep those writes idempotent. Put a deadline on long-running dependencies because a healthy polling loop continues to renew a blocked delivery.
 
-Both transports use `locked_until`. The PostgreSQL queue migration also records claim generations and interruption history. Upgrade every worker sharing the queue before relying on the ownership checks. Drain earlier workers first when processing can exceed the old lease.
+Both transports use `locked_until`. The PostgreSQL queue migration also records claim generations and interruption history. Drain older workers first. Upgrade every worker sharing the queue before relying on the ownership checks. For PostgreSQL, follow the [schema and writer cutover](postgres-upgrades.md) before resuming intake.
 
 Run `scripts/test-brokers.sh -run 'TestOperationsNativeDLQ|TestPostgresLease|TestExpiredWorker' ./internal/runtime ./transport/postgres ./transport/sqlite` to exercise real SQLite and disposable PostgreSQL delivery, supplied and generated correlation IDs, concurrent claims and a final acknowledgement.

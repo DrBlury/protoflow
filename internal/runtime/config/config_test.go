@@ -148,6 +148,17 @@ func TestConfigValidate_NATSTransport(t *testing.T) {
 }
 
 func TestConfigValidate_AWSTransport(t *testing.T) {
+	t.Run("rejects ambiguous credentials and invalid endpoints offline", func(t *testing.T) {
+		cfg := Config{PubSubSystem: "aws", AWSRegion: "us-east-1", AWSAccessKeyID: "test"}
+		assertErrorContains(t, cfg.Validate(), "both static credential fields")
+		cfg.AWSSecretAccessKey = "test"
+		cfg.AWSEndpoint = "http://localhost:4566?token=private"
+		assertErrorContains(t, cfg.Validate(), "endpoint")
+		cfg.AWSEndpoint = "http://localhost:4566"
+		if err := cfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
+	})
 	t.Run("missing region", func(t *testing.T) {
 		cfg := Config{PubSubSystem: "aws"}
 		err := cfg.Validate()

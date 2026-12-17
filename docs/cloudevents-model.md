@@ -1,186 +1,76 @@
-# CloudEvents Model
+# Send and handle CloudEvents
 
-Protoflow standardizes on [CloudEvents v1.0](https://github.com/cloudevents/spec/blob/v1.0/spec.md) as its canonical event model. Protoflow reliability semantics are expressed via CloudEvents Extensions rather than inventing a custom envelope format.
+Choose a structured JSON envelope when the consumer needs an event ID, source, type and payload together. For a plain JSON body use [a JSON handler](handlers/README.md). Protoflow also supports raw Watermill messages and Protobuf's JSON encoding.
 
-## Event Structure
+## Publish and receive one event
+
+These functions use `context`, `log/slog` and `github.com/drblury/protoflow`. Call `registerReceipts` before starting the service, then call `sendOrder` after [readiness](configuration/README.md#service-lifecycle). Use a fresh ID for a new event and the original ID for retries of that event.
 
 ```go
-type Event struct {
-    // Required attributes
-    SpecVersion     string            // Always "1.0"
-    Type            string            // Event type (e.g., "order.created")
-    Source          string            // Event source (e.g., "order-service")
-    ID              string            // Unique event ID (ULID)
+func registerReceipts(svc *protoflow.Service) error {
+    return svc.ConsumeEvents("orders.created", func(ctx context.Context, evt protoflow.Event) error {
+        var order struct {
+            ID string `json:"id"`
+        }
+        if err := evt.UnmarshalData(&order); err != nil || order.ID == "" {
+            return protoflow.ErrUnprocessable
+        }
+        slog.InfoContext(ctx, "order received", "id", order.ID, "event", evt.ID)
+        return nil
+    })
+}
 
-    // Optional attributes
-    Time            time.Time         // When the event occurred
-    DataContentType *string           // Content type (e.g., "application/json")
-    DataSchema      *string           // Schema URI for data validation
-    Subject         *string           // Subject of the event
-
-    // Payload
-    Data            any               // Event data (JSON-serializable)
-    DataBase64      *string           // Base64-encoded binary data
-
-    // Extensions
-    Extensions      map[string]any    // Custom extension attributes
+func sendOrder(ctx context.Context, svc *protoflow.Service, eventID string) error {
+    evt := protoflow.NewCloudEventWithID(eventID, "orders.created", "/orders",
+        map[string]string{"id": "A-1042"}).WithSubject("A-1042")
+    return svc.PublishEvent(ctx, evt)
 }
 ```
 
-## JSON Format
+`NewCloudEvent` generates a ULID and sets UTC time. `PublishData` constructs and publishes in one call. `PublishEventAfter` and `PublishDataAfter` request a [delay](roadmap-delayed-delivery.md). Run the [JetStream example](../examples/nats-cloudevents-delayed/README.md) to watch a retry and dead-letter forward.
 
-CloudEvents are serialized as JSON with extensions flattened into the top-level object:
+## What goes on the wire
+
+The [publisher](../internal/runtime/cloudevents_api.go) uses the event type as the topic. It sends a JSON envelope in the Watermill payload, mirrors core fields in `ce_*` metadata and converts non-nil extensions to text for transport metadata. The initial Watermill UUID is the event ID. This is one possible envelope.
 
 ```json
 {
   "specversion": "1.0",
-  "type": "order.created",
-  "source": "order-service",
-  "id": "01HX7QDXKS8MN4VKXQJF3J6YRP",
-  "time": "2024-01-15T10:30:00Z",
-  "datacontenttype": "application/json",
-  "subject": "orders/ORD-001",
-  "data": {
-    "order_id": "ORD-001",
-    "customer_id": "CUST-123",
-    "amount": 99.99,
-    "currency": "USD"
-  },
-  "pf_attempt": 1,
-  "pf_max_attempts": 3,
-  "pf_trace_id": "abc123"
+  "type": "orders.created",
+  "source": "/orders",
+  "id": "evt-1042",
+  "time": "2026-01-21T09:00:00Z",
+  "subject": "A-1042",
+  "data": {"id": "A-1042"},
+  "pf_correlation_id": "request-456"
 }
 ```
 
-## Creating Events
+- [`Event.Validate`](../internal/runtime/cloudevents/event.go) requires `specversion` equal to `1.0` and nonempty type, source and ID. Validation and JSON encoding reject reserved extension names, simultaneous JSON and base64 data, and invalid standard base64. Publication validates before sending. See [wire tests](../internal/runtime/cloudevents/wire_test.go).
+- The application checks source and schema URIs, allowed event types, extension conventions and payload rules. Use a scoped event ID that is unique across producers on the same queue. [Transactional PostgreSQL](transactional-workers.md) identifies a delivery by physical topic and transport UUID.
+- `UnmarshalData` decodes JSON data into a pointer. Missing data and binary data return errors. Read `DataBase64` explicitly and decode the string for binary data. JSON numbers pass through `any` and can lose precision. Keep opaque identifiers as strings.
+- Extensions appear at the top level. [Protoflow-specific fields](protoflow-extensions.md) such as `pf_attempt` may require translation for another implementation. Test the actual receiver. `Clone` copies the extension map and optional pointers. Treat the data and nested extension values as shared.
 
-### Basic Event
+## Check the consumer boundary
 
-```go
-import "github.com/drblury/protoflow"
+`ConsumeEvents` and `RegisterCloudEventsHandler` first try to decode and validate the structured envelope. If that fails, the [compatibility path](../internal/runtime/cloudevents_api.go) builds an event with the Watermill UUID and the raw payload as **a string**. It reads the type from `ce_type` or `event_message_schema` and the source from `ce_source` or `event_source`. Each defaults to `unknown`. A subscription selects a topic. It cannot certify the type or source inside an incoming envelope.
 
-// Create a new CloudEvent
-evt := protoflow.NewCloudEvent("order.created", "order-service", OrderData{
-    OrderID:    "ORD-001",
-    CustomerID: "CUST-123",
-    Amount:     99.99,
-})
-```
+For a strict boundary, use a raw handler and decode the original bytes with `json.Unmarshal` into `protoflow.Event`. Call `Validate`, verify the expected type and allowed source, enforce the data contract and reject untrusted metadata. Validating a synthetic event later cannot establish that the received bytes contained a valid envelope.
 
-### With Optional Attributes
+## Decide what a failure means
 
-```go
-evt := protoflow.NewCloudEvent("order.created", "order-service", data).
-    WithSubject("orders/ORD-001").
-    WithDataContentType("application/json").
-    WithDataSchema("https://schemas.example.com/order/v1.json")
-```
+**Transactional PostgreSQL** rolls back on **every non-nil handler error**, including `ErrSkip` and `ErrRetryAfter`. Local retry middleware can invoke the handler again. Native [SQL delivery limits](configuration/README.md#sql-delivery-limits) govern failed deliveries and native dead letters. A terminal consumer that intentionally does nothing should return `nil`. A successful routed handler forwards to its declared outputs. Use a terminal consumer with conditional publication through the handler context when filtering is required.
 
-### With Extensions
+For **ordinary CloudEvents handlers**, the [result handler](../internal/runtime/cloudevents_api.go) applies the following policy.
 
-```go
-evt := protoflow.NewCloudEvent("order.created", "order-service", data).
-    WithExtension("customer_tier", "premium").
-    WithExtension("region", "us-east-1")
+| Return value | Behavior |
+| --- | --- |
+| `nil` | Success. A [route](handlers/routing.md#cloudevents) creates one new event per output. |
+| `protoflow.ErrSkip` | Success without route forwarding. |
+| `protoflow.ErrUnprocessable`, `protoflow.ErrDeadLetter` or `protoflow.ErrDeadLetterWithReason(reason, cause)` | Attempt immediate forwarding to `<registered-event-type>.dead`. |
+| `protoflow.ErrRetry` or an ordinary error | Return an error for retry unless the event attempt limit has been reached. At the limit, try a dead-letter forward. |
+| `protoflow.ErrRetryAfter(delay, cause)` | At the limit, try a dead-letter forward. Otherwise, when `SupportsDelay` is set, republish with delay metadata and return success only after publication succeeds. Without that flag, return the error for ordinary retry. |
 
-// Or use protoflow extension helpers
-protoflow.SetCorrelationID(&evt, "req-123")
-protoflow.SetTraceID(&evt, "trace-abc")
-```
+The default event limit is three attempts including the first. A positive `CloudEventsHandlerRegistration.MaxAttempts` overrides the envelope setting. The handler increments the count on each invocation and retains it in the current message's metadata. A broker redelivery of the original bytes can restart the count. Middleware retry budgets, broker limits and lease takeovers are independent. Check [what actually honors delays](roadmap-delayed-delivery.md#current-status), especially for AWS and RabbitMQ.
 
-## Event Type Naming Convention
-
-Protoflow recommends the following naming convention:
-
-```
-<resource>.<action>[.v<version>]
-```
-
-| Event Type | Description |
-|------------|-------------|
-| `customer.created` | New customer registered |
-| `customer.updated` | Customer data changed |
-| `customer.updated.v2` | Breaking change to update event |
-| `order.placed` | Order submitted |
-| `order.confirmed` | Order confirmed |
-| `invoice.paid` | Invoice payment received |
-| `user.deleted` | User account removed |
-
-### Versioning Strategy
-
-For breaking changes:
-1. **Bump version in event type** (recommended): `customer.updated` → `customer.updated.v2`
-2. **Use pf_event_version extension** (optional): Keep type same, add `"pf_event_version": "2"`
-
-## Event Validation
-
-Events are validated before publishing:
-
-```go
-err := evt.Validate()
-if err != nil {
-    // Handle validation error
-}
-```
-
-Required fields:
-- `specversion` must be "1.0"
-- `type` must not be empty
-- `source` must not be empty
-- `id` must not be empty (auto-generated if not provided)
-
-## Publishing Events
-
-```go
-// Publish immediately
-err := svc.PublishEvent(ctx, evt)
-
-// Publish with delay
-err := svc.PublishEventAfter(ctx, evt, 5*time.Minute)
-
-// Convenience API
-err := svc.PublishData(ctx, "order.created", "order-service", data,
-    protoflow.WithCorrelationID("req-123"),
-    protoflow.WithSubject("orders/ORD-001"),
-)
-```
-
-## Consuming Events
-
-```go
-err := svc.ConsumeEvents("order.created", func(ctx context.Context, evt protoflow.Event) error {
-    // Access event attributes
-    log.Printf("Event: %s from %s", evt.Type, evt.Source)
-
-    // Access data (type assertion required)
-    if data, ok := evt.Data.(map[string]any); ok {
-        orderID := data["order_id"].(string)
-    }
-
-    // Access extensions
-    correlationID := protoflow.GetCorrelationID(evt)
-    attempt := protoflow.GetAttempt(evt)
-
-    return nil // Acknowledge
-})
-```
-
-## Compatibility with Legacy Code
-
-Protoflow maintains backward compatibility. The new CloudEvents API works alongside existing proto/JSON handlers:
-
-```go
-// Legacy proto handler (still works)
-protoflow.RegisterProtoHandler(svc, protoflow.ProtoHandlerRegistration[*pb.Order]{
-    Name:         "order-handler",
-    ConsumeQueue: "orders",
-    Handler:      handleOrder,
-})
-
-// New CloudEvents handler
-svc.ConsumeEvents("order.created", func(ctx context.Context, evt protoflow.Event) error {
-    // ...
-})
-```
-
-Both can coexist in the same service.
+A delayed retry or dead-letter forward preserves event ID and type and assigns a new transport UUID. A failed forward returns an error. A successful forward and acknowledgement of the original can still be separated by a crash. Protect side effects from duplicates. An event marked as a dead letter cannot be forwarded recursively to another `.dead` topic by this path. Subscribe to that topic separately. The [operations console](operations.md) reviews native SQL dead letters.

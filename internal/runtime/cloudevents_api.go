@@ -17,12 +17,12 @@ import (
 )
 
 // EventHandler is the callback signature for CloudEvents handlers.
-// Return nil to acknowledge, or an error to control retry/DLQ behavior:
-//   - nil: acknowledge the message
-//   - ErrRetry: retry with default delay
-//   - ErrRetryAfter(d): retry after specific delay
-//   - ErrDeadLetter: send to dead letter queue
-//   - any other error: treated as ErrRetry
+// Return nil on success. A transactional handler must return nil to commit.
+// Any error rolls back its writes and follows the SQL delivery policy.
+// Outside a transaction, ErrSkip acknowledges without forwarding, and
+// ErrDeadLetter and ErrUnprocessable request dead-letter publication.
+// Other errors request a retry. The configured transport and middleware
+// determine whether a requested delay can be honored.
 type EventHandler func(ctx context.Context, evt ce.Event) error
 
 // PublishOption configures event publishing behavior.
@@ -60,7 +60,8 @@ func WithDataSchema(schema string) PublishOption {
 	}
 }
 
-// WithExtension adds a CloudEvents extension attribute.
+// WithExtension adds a CloudEvents extension attribute. Publication rejects
+// reserved names such as id and ce_id so metadata agrees with the payload.
 func WithExtension(key string, value any) PublishOption {
 	return func(o *publishOptions) {
 		if o.extensions == nil {
@@ -118,7 +119,8 @@ func (s *Service) publishTo(ctx context.Context, topic string, evt ce.Event, for
 	return s.Publish(ctx, topic, msg)
 }
 
-// PublishEventAfter publishes a CloudEvent with a delay before processing.
+// PublishEventAfter requests a delay. A transport without delay support can
+// deliver the event immediately.
 func (s *Service) PublishEventAfter(ctx context.Context, evt ce.Event, delay time.Duration) error {
 	if delay > 0 {
 		evt = evt.Clone()
@@ -135,7 +137,7 @@ func (s *Service) PublishData(ctx context.Context, eventType, source string, dat
 	return s.PublishEvent(ctx, evt)
 }
 
-// PublishDataAfter publishes data as a CloudEvent with a delay.
+// PublishDataAfter requests delayed delivery if the transport supports it.
 func (s *Service) PublishDataAfter(ctx context.Context, eventType, source string, data any, delay time.Duration, opts ...PublishOption) error {
 	evt := ce.New(eventType, source, data)
 	applyPublishOptions(&evt, opts)
@@ -443,9 +445,6 @@ func tryFromWatermillMessage(msg *message.Message) ce.Event {
 	// Try parsing as CloudEvent first
 	var evt ce.Event
 	if err := json.Unmarshal(msg.Payload, &evt); err == nil && evt.Validate() == nil {
-		if evt.ID == "" {
-			evt.ID = msg.UUID
-		}
 		return evt
 	}
 
@@ -485,23 +484,12 @@ func tryFromWatermillMessage(msg *message.Message) ce.Event {
 	// Set data as raw payload
 	evt.Data = string(msg.Payload)
 
-	// Copy other metadata as extensions
+	// Legacy keys such as id must not replace the identity during a later retry.
 	for k, v := range msg.Metadata {
-		if !isCloudEventsMetadata(k) {
+		if !ce.IsReserved(k) {
 			evt.Extensions[k] = v
 		}
 	}
 
 	return evt
-}
-
-// isCloudEventsMetadata returns true if the key is a CloudEvents metadata key.
-func isCloudEventsMetadata(key string) bool {
-	switch key {
-	case "ce_specversion", "ce_type", "ce_source", "ce_id", "ce_time",
-		"ce_datacontenttype", "ce_subject", "ce_dataschema":
-		return true
-	default:
-		return false
-	}
 }

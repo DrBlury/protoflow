@@ -15,7 +15,7 @@ go build ./...
 golangci-lint run --timeout=6m ./...
 ```
 
-The [development guide](docs/development/README.md) covers the linter version, optional Task shortcuts and the Docker integration suite. Keep changes on a focused branch. If you have another checkout in the middle of a merge or rebase, work in a separate clean checkout.
+The [feature list](docs/FEATURES.md) links behavior to tests. The [roadmap](ROADMAP.md) lists open work and proposed acceptance checks. The [development guide](docs/development/README.md) covers the linter version, optional Task shortcuts and the Docker integration suite. Keep changes on a focused branch. If you have another checkout in the middle of a merge or rebase, work in a separate clean checkout.
 
 ## Choose the right layer
 
@@ -26,6 +26,8 @@ The [development guide](docs/development/README.md) covers the linter version, o
 | Transport or delivery | [transport](transport) and [runtime bindings](internal/runtime/transport) | Successful delivery, unavailable broker, cancellation, retry and shutdown |
 | Lifecycle, middleware or hooks | [runtime](internal/runtime) | Startup failure, concurrent stop, handler error, cleanup and a race run |
 | Durable admission and delivery | [Command journal](docs/command-journal.md) and [public tests](journal) | Duplicate and conflicting keys, a rollback, restart after a lost delivery and unchanged typed JSON on both databases |
+| PostgreSQL migrations, timers or subscriptions | [Queue schema](docs/postgres-upgrades.md) and [workflows](docs/workflows.md) | Upgrade a restored copy, restart during a handoff, compare business totals and inspect delayed, held and dead-letter rows |
+| Operator access or recovery | [Operator policy](docs/operations-access.md) and [console](docs/operations.md) | Test read-only access, topic isolation, stale revisions, competing actions and a lost response |
 | A cross-project workflow | [HTTP example](examples/http) and [workflow test](workflow_test.go) | Follow the HTTP request ID through the final consumer on a durable queue |
 
 When changing JSON or ProtoJSON decoding, run both delivery and [checked publication tests](internal/runtime/publish_checked_test.go). A malformed local request must reach neither the broker nor the handler. Keep the encoded bytes, caller metadata and correlation ID identical on success. Exercise both branches of a multi-topic registration and a topic without a local consumer.
@@ -53,6 +55,8 @@ Test the first visit without knowing a request ID. Open **Live flow**, select a 
 
 The [dashboard](dashboard) is embedded in Go and has no external assets at runtime. Start [the parcel example](examples/operations) manually or run the browser tests from a clean checkout with Node 22+, Go and a C compiler.
 
+On macOS, keep the login user’s normal `HOME` and check `/usr/bin/security default-keychain -d user` in the launch environment before running WebKit. If it is unavailable or the browser needs an isolated home, omit `webkit` from both browser lists and report the missing coverage. Leave the keychain untouched.
+
 ```sh
 cd tests/dashboard
 npm ci --ignore-scripts
@@ -60,7 +64,12 @@ npx playwright install chromium firefox webkit
 PROTOFLOW_BROWSERS=chromium,firefox,webkit npm test
 ```
 
-Each case uses a new private SQLite queue, a fresh browser context and separate operator and read credentials. It verifies the dashboard, rejection of a wrong token, read-only lookup, a queue export, navigation from a failed trace, cancellation, a stale review, a real replay and an exported trace without message bodies. The timestamps and message IDs come from that run. Use `PROTOFLOW_CAPTURES` for optional Chromium captures. The WebKit launch on macOS requires the normal login home and an existing default keychain.
+Each parcel run uses a new private SQLite queue, a fresh browser context and separate operator and read credentials. It verifies the dashboard, rejection of a wrong token, read-only lookup, a queue export, navigation from a failed trace, cancellation, a stale review, a real replay and an exported trace without message bodies. The timestamps and message IDs come from that run. Use `PROTOFLOW_CAPTURES` for optional Chromium captures. The [separate OIDC browser test](docs/operations-access.md#reproduce-the-checks) uses a local TLS issuer and a fresh PostgreSQL schema per engine. From the repository root, run it with Docker after installing the browser dependencies.
+
+```sh
+PROTOFLOW_TEST_OPERATOR_BROWSERS=chromium,firefox,webkit \
+  scripts/test-brokers.sh -v -run '^TestOIDCOperatorBrowser$' ./internal/runtime
+```
 
 For links from other tools, check the locked and unavailable views before trying a read token. Exercise a short public ID, an invalid fragment and a second navigation. Verify that lock and reload forget the selection and that no replay request is made. Use [the parcel browser test](tests/dashboard/dashboard.test.js).
 
@@ -72,6 +81,6 @@ Before changing [multi-topic delivery](docs/handlers/routing.md), test every for
 
 ## Submit a change
 
-Describe the behavior before and after the patch, any migration needed and the exact checks you ran. Distinguish skipped providers from passing integration tests. Update the public example, documentation and tests in the same change. For integration work, include the resolved Protoflow revision and the matching Hatch or APIWeaver revision.
+Describe the behavior before and after the patch, any migration needed and the exact checks you ran. Distinguish skipped providers from passing integration tests. Update the public example, documentation and tests in the same change. For public Go changes, compare exported symbols against the previous tag and compile a downstream module. Check configuration and stored data separately using the [upgrade guide](docs/UPGRADING.md). For integration work, include the resolved Protoflow revision and the matching Hatch or APIWeaver revision.
 
 The [service workflow](.github/workflows/ci.yml) runs on pull requests into `main`, pushes to `main` and manual dispatch. Run it on the feature branch before promotion. Coverage and SBOM uploads run only on a push to `main`. Keep pull requests free of local `replace` directives, generated databases and live credentials.

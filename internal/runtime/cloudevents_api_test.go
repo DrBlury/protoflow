@@ -502,6 +502,34 @@ func TestToWatermillMessage(t *testing.T) {
 	})
 }
 
+func TestCloudEventTransportIdentity(t *testing.T) {
+	for _, key := range []string{"id", "ce_id", "type", "ce_type", "data"} {
+		e := ce.NewWithID("original", "invoice", "billing", nil).WithExtension(key, "other")
+		m, err := toWatermillMessage(e)
+		require.ErrorContains(t, err, key)
+		require.Nil(t, m)
+	}
+
+	// Legacy publishers may have used generic metadata names such as id.
+	m := message.NewMessage("job-42", []byte("plain bytes"))
+	m.Metadata.Set("id", "legacy")
+	m.Metadata.Set("ce_id", "other")
+	m.Metadata.Set("ce_type", "invoice")
+	m.Metadata.Set("data", "conflict")
+	m.Metadata.Set("batch", "weekly")
+	fallback := tryFromWatermillMessage(m)
+	require.Equal(t, "job-42", fallback.ID)
+	require.Equal(t, "plain bytes", fallback.Data)
+	require.Equal(t, "weekly", fallback.Extensions["batch"])
+	again, err := toWatermillMessage(fallback)
+	require.NoError(t, err)
+	var decoded ce.Event
+	require.NoError(t, json.Unmarshal(again.Payload, &decoded))
+	require.Equal(t, again.UUID, decoded.ID)
+	require.Equal(t, again.Metadata.Get("ce_id"), decoded.ID)
+	require.Equal(t, fallback.Data, decoded.Data)
+}
+
 // Test tryFromWatermillMessage
 
 func TestTryFromWatermillMessage(t *testing.T) {
@@ -550,16 +578,14 @@ func TestTryFromWatermillMessage(t *testing.T) {
 	})
 }
 
-// Test isCloudEventsMetadata
-
-func TestIsCloudEventsMetadata(t *testing.T) {
+func TestReservedCloudEventsMetadata(t *testing.T) {
 	ceKeys := []string{
 		"ce_specversion", "ce_type", "ce_source", "ce_id",
 		"ce_time", "ce_datacontenttype", "ce_subject", "ce_dataschema",
 	}
 
 	for _, key := range ceKeys {
-		assert.True(t, isCloudEventsMetadata(key), "expected %s to be CE metadata", key)
+		assert.True(t, ce.IsReserved(key), "expected %s to be CE metadata", key)
 	}
 
 	nonCEKeys := []string{
@@ -567,7 +593,7 @@ func TestIsCloudEventsMetadata(t *testing.T) {
 	}
 
 	for _, key := range nonCEKeys {
-		assert.False(t, isCloudEventsMetadata(key), "expected %s to not be CE metadata", key)
+		assert.False(t, ce.IsReserved(key), "expected %s to not be CE metadata", key)
 	}
 }
 

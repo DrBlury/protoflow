@@ -44,7 +44,7 @@ Both metadata values are produced by the CloudEvents conversion for a positive w
 
 ## PostgreSQL
 
-For [cancellable deadlines, repeated timers or waiting for several replies](workflows.md), register the PostgreSQL workflow clock. Directly delayed messages below have no schedule revision or cancellation handle.
+For [cancellable deadlines, repeated timers or waiting for several replies](workflows.md), register the PostgreSQL workflow clock. A message published with `PublishEventAfter` has no schedule revision or cancellation handle.
 
 To inspect the default schema without returning payloads, use a read-only connection with the appropriate grants.
 
@@ -66,6 +66,6 @@ Use stable identities for repeatable work. Review [the crash boundaries](transac
 
 ## Roadmap
 
-A persistent calendar scheduler, cancellation, rescheduling, recurring jobs and a dedicated scheduled-job console would require additional work. For a deadline that changes after submission, persist the current business decision and check it again inside the handler before applying the effect.
+The [roadmap](../ROADMAP.md) proposes adapter checks for unsupported delays and a console for reviewing stored timers. Today, use the [PostgreSQL workflow APIs](workflows.md) to change a deadline or cancel a pending timer. Check the current business decision in the handler whenever a delivery may already be queued.
 
-See [the runnable JetStream example](../examples/nats-cloudevents-delayed/main.go) and [the extension reference](protoflow-extensions.md).
+See [the runnable JetStream example](../examples/nats-cloudevents-delayed/README.md) and [the extension reference](protoflow-extensions.md).

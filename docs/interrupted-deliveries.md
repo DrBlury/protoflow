@@ -20,7 +20,7 @@ A failed metrics query reports zero for query success and omits the other sample
 
 ## Isolate a delivery
 
-1. Open **Interruptions** in the [console](operations.md). Check the physical topic, ID, recent deadlines, owner changes, failure count and service logs. A reader can inspect metadata only.
+1. Open **Interruptions** in the [console](operations.md). Check the physical topic, ID, recent lease expiries, consecutive interruptions and retry count. Compare them with worker logs to identify which replica held the claim. A reader can inspect metadata only.
 2. With replay access, review one revision and choose **Hold**. An active worker can finish. A requested hold stops the next attempt at a claim boundary if the original result did not commit. A held row stays in the queue, outside normal claims. Other eligible messages can continue. Work ordered behind it in the same journal scope may wait.
 3. Correct the handler, fix the dependency or reconcile the remote effect. **Release** retains the original ID, schedule, body, total losses and SQL retry count while resetting the interruption streak. A release only makes work eligible. Check for completion.
 4. If the reply is lost, refresh the row and inspect [audit records](operations-access.md) before acting again. A new owner or review invalidates stale confirmations. Neither replays nor holds can roll back an external charge.

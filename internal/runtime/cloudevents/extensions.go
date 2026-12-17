@@ -19,7 +19,7 @@ const (
 	// ExtDeadLetter indicates the event has been moved to DLQ.
 	ExtDeadLetter = "pf_dead_letter"
 
-	// ExtTraceID is the distributed trace ID (W3C traceparent compatible).
+	// ExtTraceID stores the trace ID supplied by the publisher.
 	ExtTraceID = "pf_trace_id"
 
 	// ExtParentID is the parent span ID for trace correlation.
@@ -88,7 +88,7 @@ func IncrementAttempt(evt *Event) int {
 	return newAttempt
 }
 
-// ExceedsMaxAttempts returns true if the current attempt exceeds the max.
+// ExceedsMaxAttempts reports whether the attempt count has reached the limit.
 func ExceedsMaxAttempts(evt Event) bool {
 	return GetAttempt(evt) >= GetMaxAttempts(evt)
 }

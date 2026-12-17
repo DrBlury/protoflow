@@ -33,18 +33,18 @@ golangci-lint run --timeout=6m ./...
 
 If `go test` reports a shuffle seed, use it in place of `12345`. A passing package rerun helps narrow down the cause. Repeat the full failing command after the fix.
 
-## Exercise PostgreSQL, NATS and JetStream
+## Exercise PostgreSQL, NATS, JetStream and Moto
 
 With Bash, OpenSSL and a local Docker daemon available, run the same [fixture script](../../scripts/test-brokers.sh) as CI. It uses random PostgreSQL credentials, ephemeral loopback ports, temporary storage and per-run container IDs. Cleanup targets only the containers it created.
 
 ```sh
 scripts/test-brokers.sh
-scripts/test-brokers.sh -count=3 -run 'TestNATSBrokers|TestRequestToEventWorkflow|TestCloudEventForwarding|TestPoisonForwarding' . ./internal/runtime
+scripts/test-brokers.sh -count=3 -run 'TestNATSBrokers|TestSNSSQSDelivery|TestRequestToEventWorkflow|TestCloudEventForwarding|TestPoisonForwarding' . ./internal/runtime ./examples/proto
 ```
 
-Docker fetches missing `postgres:16-alpine` and `nats:2.11-alpine` images by default. Set `PROTOFLOW_TEST_PULL=never` to use cached images exclusively. The script accepts extra `go test` arguments. Include the package paths when passing flags.
+Docker fetches missing `postgres:16-alpine`, `nats:2.11-alpine` and `motoserver/moto:5.1.12` images by default. Set `PROTOFLOW_TEST_PULL=never` to use cached images exclusively. The script accepts extra `go test` arguments. Include the package paths when passing flags.
 
-If you already operate disposable fixtures, set `PROTOFLOW_TEST_POSTGRES_URL` and `PROTOFLOW_TEST_NATS_URL` in the environment and run `go test -race ./...` directly. PostgreSQL tests create queue tables. JetStream tests create and remove a uniquely named stream. The ordinary local suite skips these integrations when their corresponding environment variables are absent. A local pass alone leaves those real brokers unverified.
+If you already operate disposable fixtures, set `PROTOFLOW_TEST_POSTGRES_URL`, `PROTOFLOW_TEST_NATS_URL` and `PROTOFLOW_TEST_MOTO_URL` in the environment and run `go test -race ./...` directly. PostgreSQL tests create queue tables. JetStream tests create and remove a uniquely named stream. The [SNS/SQS example](../configuration/README.md#try-an-order-on-moto) requires a disposable Moto endpoint on `http://127.0.0.1:PORT`. It leaves its topics and queues on the emulator until teardown. The ordinary local suite skips these integrations when their corresponding environment variables are absent. A local pass alone leaves those real brokers unverified.
 
 ## Optional Task shortcuts
 
@@ -54,7 +54,7 @@ Install [Task](https://taskfile.dev/installation/) and run `task --list` for the
 | --- | --- |
 | `task lint` | Module consistency, vet and golangci-lint |
 | `task test` | The shuffled race suite |
-| `task test:brokers` | The race suite with isolated PostgreSQL and NATS fixtures |
+| `task test:brokers` | The race suite with isolated PostgreSQL, NATS and Moto fixtures |
 | `task examples:simple` | One in-memory delivery |
 | `task examples:http` | A loopback HTTP server and JSON worker |
 

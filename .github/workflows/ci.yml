@@ -50,7 +50,7 @@ jobs:
       - name: Deliver an order with the standalone example
         run: go run ./examples/simple
 
-      - name: Test with race detection, NATS, JetStream and PostgreSQL
+      - name: Test with race detection, NATS, JetStream, PostgreSQL and Moto
         run: scripts/test-brokers.sh -shuffle=on -coverprofile=coverage.out -covermode=atomic ./...
 
       - name: Upload coverage to Codecov

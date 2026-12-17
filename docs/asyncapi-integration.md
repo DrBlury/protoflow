@@ -1,367 +1,45 @@
-# AsyncAPI Integration
+# Describe and check an event contract
 
-Protoflow supports AsyncAPI for event-driven API documentation and tooling integration.
+A producer and a consumer need to agree on the **topic, encoding and payload**. An AsyncAPI document describes that agreement. Protoflow delivers the messages. Contract generation, document hosting and application validation are separate steps.
 
-## Overview
+| Need | Owner |
+| --- | --- |
+| Register a handler and check locally registered JSON or Protobuf decoders | [Protoflow](http-to-events.md#check-a-local-consumer-before-publishing) |
+| Generate an AsyncAPI 3.0.0 document and check managed handlers and HTTP publishers | [Hatch event tooling](https://github.com/DrBlury/hatch/blob/v1.0.0/docs/EVENTS.md) |
+| Serve a supplied document and provide a viewer | [APIWeaver `info`](https://github.com/DrBlury/apiweaver/blob/v1.0.0/info/README.md) |
+| Validate business rules, test remote consumers, review compatibility and coordinate rollout | Your application and consuming teams |
 
-[AsyncAPI](https://www.asyncapi.com/) is a specification for defining asynchronous APIs. Protoflow can:
+## Check a local consumer in Go
 
-- Validate event types against AsyncAPI definitions
-- Generate Go structs from JSON Schema
-- Auto-discover topics from AsyncAPI files
-- Provide runtime validation
-
-## AsyncAPI Document Structure
-
-```yaml
-asyncapi: "2.6.0"
-info:
-  title: Order Events API
-  version: "1.0.0"
-  description: Event-driven order processing API
-
-servers:
-  production:
-    url: nats://events.example.com:4222
-    protocol: nats
-    description: Production NATS server
-
-defaultContentType: application/cloudevents+json
-
-channels:
-  order.created:
-    description: New order has been placed
-    subscribe:
-      operationId: onOrderCreated
-      message:
-        $ref: "#/components/messages/OrderCreated"
-
-  order.confirmed:
-    description: Order has been confirmed
-    subscribe:
-      message:
-        $ref: "#/components/messages/OrderConfirmed"
-
-  payment.processed:
-    description: Payment has been processed
-    publish:
-      message:
-        $ref: "#/components/messages/PaymentProcessed"
-
-components:
-  messages:
-    OrderCreated:
-      name: OrderCreated
-      title: Order Created Event
-      contentType: application/json
-      traits:
-        - $ref: "#/components/messageTraits/CloudEventHeaders"
-      payload:
-        $ref: "#/components/schemas/OrderPayload"
-
-    OrderConfirmed:
-      name: OrderConfirmed
-      title: Order Confirmed Event
-      contentType: application/json
-      traits:
-        - $ref: "#/components/messageTraits/CloudEventHeaders"
-      payload:
-        $ref: "#/components/schemas/OrderConfirmPayload"
-
-    PaymentProcessed:
-      name: PaymentProcessed
-      title: Payment Processed Event
-      contentType: application/json
-      payload:
-        $ref: "#/components/schemas/PaymentPayload"
-
-  schemas:
-    OrderPayload:
-      type: object
-      required:
-        - order_id
-        - customer_id
-        - items
-        - total
-      properties:
-        order_id:
-          type: string
-          format: uuid
-          description: Unique order identifier
-        customer_id:
-          type: string
-          description: Customer identifier
-        items:
-          type: array
-          items:
-            $ref: "#/components/schemas/OrderItem"
-        total:
-          type: number
-          format: float
-          description: Order total amount
-        currency:
-          type: string
-          default: USD
-
-    OrderItem:
-      type: object
-      properties:
-        sku:
-          type: string
-        quantity:
-          type: integer
-          minimum: 1
-        price:
-          type: number
-
-    OrderConfirmPayload:
-      type: object
-      properties:
-        order_id:
-          type: string
-        confirmed_at:
-          type: string
-          format: date-time
-        estimated_delivery:
-          type: string
-          format: date-time
-
-    PaymentPayload:
-      type: object
-      properties:
-        payment_id:
-          type: string
-        order_id:
-          type: string
-        status:
-          type: string
-          enum: [pending, completed, failed]
-        amount:
-          type: number
-
-  messageTraits:
-    CloudEventHeaders:
-      headers:
-        type: object
-        properties:
-          ce_specversion:
-            type: string
-            const: "1.0"
-          ce_type:
-            type: string
-          ce_source:
-            type: string
-          ce_id:
-            type: string
-            format: uuid
-          ce_time:
-            type: string
-            format: date-time
-```
-
-## Using AsyncAPI with Protoflow
-
-### Loading AsyncAPI Definitions
+Register the matching [handler](handlers/README.md) before publishing. For a service with a JSON input on `orders.created`, try this function with an order containing one string field.
 
 ```go
-import "github.com/drblury/protoflow/asyncapi"
-
-// Load AsyncAPI document
-spec, err := asyncapi.LoadFile("asyncapi.yaml")
-if err != nil {
-    log.Fatal(err)
-}
-
-// Get available channels
-channels := spec.Channels()
-for name, channel := range channels {
-    fmt.Printf("Channel: %s - %s\n", name, channel.Description)
+func submitOrder(ctx context.Context, svc *protoflow.Service, id string) error {
+    return svc.PublishCheckedJSON(ctx, "orders.created",
+        map[string]string{"id": id},
+        protoflow.NewMetadata("origin", "api"))
 }
 ```
 
-### Validating Event Types
+[The publisher](../internal/runtime/publisher.go) serializes once, gives each matching local JSON and Protobuf decoder a copy, then publishes the original bytes if all checks pass. An incompatible decoder can return a `*protoflow.DecodeError` before contacting the transport. With no matching typed decoders this still publishes. Raw handlers, CloudEvents and other processes are outside this check. A missing required business value can decode successfully.
 
-```go
-// Validate that an event type exists in the spec
-if !spec.HasChannel("order.created") {
-    log.Warn("Unknown event type: order.created")
-}
+The Protoflow module has no `asyncapi` package. Your application or build tooling owns document generation and schema validation. If you maintain your own Go service, version a contract with its handlers. Check real serialized examples against the consumer, including an incompatible example and one with optional fields missing. Use [the publication tests](../internal/runtime/publish_checked_test.go) and [mixed-format workflow](../workflow_test.go) as starting points.
 
-// Validate event payload against schema
-evt := protoflow.NewCloudEvent("order.created", "order-service", orderData)
-if err := spec.ValidatePayload("order.created", evt.Data); err != nil {
-    log.Error("Invalid payload", err)
-}
+## Check a Hatch project
+
+Run these commands in a generated project with the Hatch CLI. Inspect the contract first, then export it after the checks pass.
+
+```sh
+hatch events
+hatch events --check
+hatch contracts
+hatch events --check --json > asyncapi.json
 ```
 
-### Auto-Registering Handlers
+`hatch events --check` checks the managed document and generated code against the project. `hatch contracts` also checks declared HTTP-to-event links. Review any deliberate custom routing separately. For a project with an `orders.created` receive operation and a sample, run `hatch try orders.created --example`. This executes your Go handlers locally. Isolate real dependencies first, especially handlers that call another service. An in-memory run cannot prove delivery through a deployed broker.
 
-```go
-// Register handlers for all subscribed channels
-for channelName, channel := range spec.Channels() {
-    if channel.Subscribe != nil {
-        err := svc.ConsumeEvents(channelName, createHandler(channelName))
-        if err != nil {
-            log.Fatal(err)
-        }
-    }
-}
-```
+## Publish the document alongside the API
 
-## Generating Go Types
+With APIWeaver, supply the JSON to `info.WithAsyncAPIProvider` when mounting the info routes. Choose `info.WithOfflineAsyncAPI()` for its bundled viewer. At the default root the routes are `/info/asyncapi.json` and `/info/asyncapi.html`. Restrict access when the contract reveals internal names or examples.
 
-Use `asyncapi-codegen` or similar tools to generate Go structs:
-
-```bash
-# Using asyncapi-codegen
-asyncapi-codegen -i asyncapi.yaml -o events/types.go -p events
-```
-
-Generated code:
-
-```go
-package events
-
-type OrderPayload struct {
-    OrderID    string      `json:"order_id"`
-    CustomerID string      `json:"customer_id"`
-    Items      []OrderItem `json:"items"`
-    Total      float64     `json:"total"`
-    Currency   string      `json:"currency,omitempty"`
-}
-
-type OrderItem struct {
-    SKU      string  `json:"sku"`
-    Quantity int     `json:"quantity"`
-    Price    float64 `json:"price"`
-}
-
-type PaymentPayload struct {
-    PaymentID string  `json:"payment_id"`
-    OrderID   string  `json:"order_id"`
-    Status    string  `json:"status"`
-    Amount    float64 `json:"amount"`
-}
-```
-
-## CloudEvents Mapping
-
-Map AsyncAPI channels to CloudEvents event types:
-
-| AsyncAPI Channel | CloudEvents Type |
-|-----------------|------------------|
-| `order.created` | `order.created` |
-| `order.confirmed` | `order.confirmed` |
-| `payment.processed` | `payment.processed` |
-
-The channel name becomes the CloudEvents `type` attribute.
-
-## Topic Validation
-
-Validate that configured topics exist:
-
-```go
-func validateTopics(spec *asyncapi.Spec, cfg *protoflow.Config) error {
-    // Get topics from config or handler registrations
-    topics := []string{"order.created", "payment.processed"}
-
-    for _, topic := range topics {
-        if !spec.HasChannel(topic) {
-            return fmt.Errorf("topic %q not defined in AsyncAPI spec", topic)
-        }
-    }
-    return nil
-}
-```
-
-## Runtime Schema Validation
-
-Enable runtime payload validation:
-
-```go
-svc.ConsumeEvents("order.created", func(ctx context.Context, evt protoflow.Event) error {
-    // Validate against AsyncAPI schema
-    if err := spec.ValidatePayload("order.created", evt.Data); err != nil {
-        log.Error("Schema validation failed", err)
-        return protoflow.ErrDeadLetterWithReason("schema validation failed", err)
-    }
-
-    // Process valid event...
-    return nil
-})
-```
-
-## Best Practices
-
-1. **Single source of truth**: Keep AsyncAPI document as the contract
-2. **Version in event type**: Use `order.created.v2` for breaking changes
-3. **Generate types**: Use code generation for type safety
-4. **Validate early**: Validate payloads at publish time when possible
-5. **Document extensions**: Include protoflow extensions in the spec
-
-## Example: Complete Integration
-
-```go
-package main
-
-import (
-    "context"
-    "log"
-
-    "github.com/drblury/protoflow"
-    "github.com/drblury/protoflow/asyncapi"
-    "myapp/events" // Generated types
-)
-
-func main() {
-    ctx := context.Background()
-
-    // Load AsyncAPI spec
-    spec, err := asyncapi.LoadFile("asyncapi.yaml")
-    if err != nil {
-        log.Fatal(err)
-    }
-
-    // Create service
-    cfg := &protoflow.Config{
-        PubSubSystem: "nats-jetstream",
-        NATSURL:      "nats://localhost:4222",
-    }
-    svc := protoflow.NewService(cfg, logger, ctx, protoflow.ServiceDependencies{})
-
-    // Register handlers from spec
-    registerHandlers(svc, spec)
-
-    // Start
-    svc.Start(ctx)
-}
-
-func registerHandlers(svc *protoflow.Service, spec *asyncapi.Spec) {
-    // Handler for order.created
-    svc.ConsumeEvents("order.created", func(ctx context.Context, evt protoflow.Event) error {
-        // Parse into generated type
-        var order events.OrderPayload
-        if err := json.Unmarshal(toJSON(evt.Data), &order); err != nil {
-            return protoflow.ErrDeadLetterWithReason("invalid payload", err)
-        }
-
-        log.Printf("Processing order %s", order.OrderID)
-
-        // Publish confirmation
-        confirm := events.OrderConfirmPayload{
-            OrderID:     order.OrderID,
-            ConfirmedAt: time.Now(),
-        }
-
-        confirmEvt := protoflow.NewCloudEvent("order.confirmed", "order-service", confirm)
-        return svc.PublishEvent(ctx, confirmEvt)
-    })
-}
-```
-
-## Tools and Resources
-
-- [AsyncAPI Specification](https://www.asyncapi.com/docs/reference/specification/v2.6.0)
-- [AsyncAPI Generator](https://github.com/asyncapi/generator)
-- [AsyncAPI Studio](https://studio.asyncapi.com/) - Visual editor
-- [asyncapi-codegen](https://github.com/lerenn/asyncapi-codegen) - Go code generator
+For a generated API with probes and both documents enabled, rebuild the binary after changing its embedded contract. Run `hatch contracts --live` against the running service. Compare the served contract with the deployed consumers before switching producers. A viewer can show an example without sending any message.

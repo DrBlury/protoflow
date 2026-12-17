@@ -35,7 +35,7 @@ tasks:
       - go test -count=1 -shuffle=on -race -timeout=4m ./...
 
   test:brokers:
-    desc: Run the same tests with disposable PostgreSQL and NATS containers
+    desc: Run the same tests with disposable PostgreSQL, NATS and Moto containers
     cmds:
       - scripts/test-brokers.sh -shuffle=on ./...
 
@@ -52,7 +52,7 @@ tasks:
     cmds: [go run ./examples/json]
 
   examples:proto:
-    desc: Start the protobuf worker with LocalStack
+    desc: Process a Protobuf order on a running local SNS/SQS emulator
     cmds: [go run ./examples/proto]
 
   examples:full:

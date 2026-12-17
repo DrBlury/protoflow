@@ -20,7 +20,7 @@ curl -i -H 'Content-Type: application/json' \
 
 The first request returns `204` after subscription. The second returns `202` and an `X-Request-ID` header. Match it to `request_id` in the worker's `Order received` log. Send `{}` to exercise the `400` response. Stop with Ctrl+C.
 
-A `202` means the transport accepted the message. It does not confirm worker completion or guarantee that an in-memory message will survive a restart. The example returns `503` when the worker is unavailable or publishing fails. [The HTTP test](../examples/http/main_test.go) checks the request, worker receipt and error paths.
+A `202` means the transport accepted the message. It does not confirm worker completion or guarantee that an in-memory message will survive a restart. The example logs the receipt in the worker and keeps no persistent receipt store. It returns `503` when the worker is unavailable or publishing fails. [The HTTP test](../examples/http/main_test.go) checks the request, worker receipt and error paths.
 
 ## Connect APIWeaver and Hatch
 
@@ -70,7 +70,7 @@ default:
 }
 ```
 
-Register consumers before publishing. The method checks the bytes it will send against **every local JSON and Protobuf input on that topic**, including each input to a multi-topic handler. It uses the same decoders as delivery. A mismatch returns `*protoflow.DecodeError` before contacting the transport. Keep the underlying decoder error private because it may contain input values. [Publication tests](../internal/runtime/publish_checked_test.go) cover shared topics, incompatible types and correlation IDs.
+Register consumers before publishing. The method checks the bytes it will send against **every local JSON and Protobuf input on that topic**, including each input to a multi-topic handler. For [named PostgreSQL subscriptions](workflows.md#give-each-team-a-copy), publish to the logical source. [Registration](../internal/runtime/registration.go) groups local subscription checks under that source. It uses the same decoders as delivery. A mismatch returns `*protoflow.DecodeError` before contacting the transport. Keep the underlying decoder error private because it may contain input values. [Publication tests](../internal/runtime/publish_checked_test.go) cover shared topics, incompatible types and correlation IDs.
 
 This costs an extra decode per local typed consumer. Use side-effect-free codecs. No business handler, middleware or application validator runs in the check. A successful publish still needs a receipt for business confirmation. Raw and CloudEvents handlers, remote consumers and later topics in a chain are outside this check. On a topic without a local JSON or Protobuf consumer, publication works like `PublishJSON`.
 
@@ -98,6 +98,6 @@ The [mixed workflow test](../workflow_test.go) uses an explicit wire-compatible 
 
 Register every handler before starting. Check `svc.Ready(ctx)` in a probe or call `svc.WaitReady(ctx)` from the HTTP startup path. The probe reflects local subscription and shutdown state. A remote broker can fail afterward, so check the publish error on every request.
 
-Use a stable business key such as the order ID for idempotent writes. A single request can create many events. Keep its correlation ID separate from the event ID. A retry or poison forward can use a new transport UUID. Acknowledge only after the required side effect succeeds. When a database change and a message must survive a crash together, store the event in the same transaction and publish from a relay. Protoflow's optional `OutboxStore` callback alone cannot make your business transaction and broker publish atomic.
+Use a stable business key such as the order ID for idempotent writes. A single request can create many events. Keep its correlation ID separate from the event ID. A retry or poison forward can use a new transport UUID. Acknowledge only after the required side effect succeeds. On [transactional PostgreSQL](transactional-workers.md), write through `postgres.Tx(ctx)` and enqueue the output in the same transaction. For a separate broker, store the event alongside the business change and publish from a relay. Protoflow's optional `OutboxStore` callback alone cannot make your business transaction and broker publish atomic.
 
 See [service lifecycle](configuration/README.md#service-lifecycle) and [handler delivery](handlers/README.md#delivery-and-failure-handling) for the corresponding service contracts.

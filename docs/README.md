@@ -1,12 +1,14 @@
 # Protoflow developer guide
 
-Choose the path that matches the work in front of you.
+[v1.0.0 feature list](FEATURES.md) · [Upgrade from v0.5.1](UPGRADING.md) · [Roadmap](../ROADMAP.md)
 
 | I want to… | Start here |
 | --- | --- |
-| See the first message arrive | [Run a standalone order](../examples/simple/main.go) |
+| See the first message arrive | [Run a standalone order](../README.md#quick-start) |
 | Connect an API, event and worker | [HTTP to events with Hatch and APIWeaver](http-to-events.md) |
-| Replace a crashed pod without applying a change twice | [Transactional workers](transactional-workers.md) |
+| Check a service contract before sending | [Local type checks, Hatch and AsyncAPI](asyncapi-integration.md) |
+| Route multiple inputs to several destinations | [Fan-in and fan-out](handlers/routing.md) |
+| Replace a crashed pod without applying a SQL change twice | [Transactional workers](transactional-workers.md) |
 | Receive independent copies, join results or schedule a deadline | [Workflows](workflows.md) |
 | Stop repeated crashes and review work | [Interrupted deliveries](interrupted-deliveries.md) |
 | Limit recovery access to a team | [Individual accounts and audit](operations-access.md) |
@@ -19,6 +21,7 @@ Choose the path that matches the work in front of you.
 | Inspect an event envelope | [CloudEvents](cloudevents-model.md) and [Protoflow extensions](protoflow-extensions.md) |
 | Follow a correlation ID or replay a failed delivery | [Operations console and protected API](operations.md) |
 | Observe a handler or poison delivery | [Lifecycle hooks](../examples/hooks/main.go) and [DLQ metrics](../examples/dlq_metrics/main.go) |
+| Connect application traces | [OpenTelemetry and request IDs](otel-tracing.md) |
 | Reproduce CI and propose changes | [Local development](development/README.md) and [contributing](../CONTRIBUTING.md) |
 
 Use the [public API](../libapi.go) in applications. The [HTTP integration test](../examples/http/main_test.go), [mixed-format workflow](../workflow_test.go) and [NATS checks](../broker_test.go) exercise it from a consumer's perspective.

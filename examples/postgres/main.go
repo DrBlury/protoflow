@@ -1,17 +1,11 @@
 // Package main demonstrates using the PostgreSQL transport with protoflow.
 //
-// PostgreSQL provides a robust, production-ready message queue with features like:
-// - Delayed messages via metadata
-// - Dead letter queue (DLQ) for failed messages
-// - Automatic retry with exponential backoff
-// - SKIP LOCKED for efficient concurrent consumers
+// The example publishes immediate and delayed orders, then reports handler
+// results. Configure retries, dead-letter review and database durability for
+// your own service before deploying it.
 //
-// Start PostgreSQL and set PGPASSWORD for the local client:
-//
-//		export PGPASSWORD="$(openssl rand -hex 16)"
-//	 export POSTGRES_PASSWORD="$PGPASSWORD"
-//	 pg=$(docker run --rm -d -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD -e POSTGRES_DB=protoflow postgres:16-alpine)
-//	 trap 'docker rm -f "$pg" >/dev/null' EXIT
+// See docs/configuration/README.md for a disposable database, the run
+// command and a query that checks the remaining poison message.
 package main
 
 import (
@@ -106,7 +100,7 @@ func publishExampleMessages(ctx context.Context, svc *protoflow.Service, logger 
 		}
 	}
 
-	// Publish a delayed order (will be processed in 5 seconds)
+	// This order becomes eligible for processing after five seconds.
 	logger.Info("📤 Publishing delayed order (5s delay)", nil)
 	delayedMsg := message.NewMessage("delayed-order", []byte("delayed-order-data"))
 	delayedMsg.Metadata.Set("protoflow_delay", "5s")

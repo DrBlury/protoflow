@@ -1,190 +1,36 @@
-# Protoflow Roadmap
+# Protoflow roadmap
 
-This document outlines the future direction and planned features for the Protoflow library.
+[What v1.0.0 ships](docs/FEATURES.md) · [Upgrade guide](docs/UPGRADING.md) · [How to contribute](CONTRIBUTING.md)
 
-## ✅ Implemented Features
+These are proposed changes and tests in priority order. Each item describes how to tell when it works. There are no scheduled dates. The existing [crash tests](internal/runtime/transactional_test.go), [OIDC replay tests](internal/runtime/operations_crash_test.go) and [broker tests](scripts/test-brokers.sh) are a starting point for the additional checks below.
 
-### Transports
+## First priority · Protect stored work
 
-- [x] **Go Channels**: In-memory transport for testing and local development
-- [x] **Kafka**: Full pub/sub support with consumer groups
-- [x] **RabbitMQ**: AMQP-based messaging with durable queues
-- [x] **AWS SNS/SQS**: Cloud-native pub/sub with LocalStack support
-- [x] **NATS**: High-performance messaging
-- [x] **NATS JetStream**: Persistent streaming with delayed delivery support
-- [x] **HTTP**: HTTP-based request/response messaging
-- [x] **I/O (File)**: File-based transport for simple message persistence
-- [x] **SQLite**: Lightweight embedded queue for simple deployments with built-in DLQ
-- [x] **PostgreSQL**: Production-ready queue with SKIP LOCKED and DLQ management
+| Proposed work | Acceptance test |
+| --- | --- |
+| Add a repeatable upgrade suite for a real v0.5.1 database and every future v1 migration | Seed a file and a PostgreSQL database using the old release. Include pending work, an expired lease, delayed work and a dead letter. Upgrade a restored copy twice. Compare payloads, IDs, retry counts and final totals. Reject incompatible schemas before admission. |
+| Add a reviewed way to retire a [named subscription](docs/workflows.md#give-each-team-a-copy) | Show pending rows, active leases, holds and dead letters first. Race a retirement with a publication. Verify no acknowledged copy disappears, no sibling queue changes and an obsolete plan cannot run. Record who authorized the cutover. |
+| Extend [retention preview](docs/postgres-upgrades.md#review-retention) with a safe, bounded maintenance workflow | Protect pending, held and replayable work, unresolved requests and workflow deadlines. Interrupt a batch and restart it. Restore a backup, retry an old key inside the retention window and check one business result. |
+| Exercise long-running PostgreSQL recovery under resource pressure | Introduce lock contention, a saturated queue pool and repeated connection loss during admission, timer delivery and acknowledgement. Check totals after recovery, expose oldest pending age and report recovery times alongside the actual workload. |
 
-### Event Model
+## Next · Make adapter behavior easier to predict
 
-- [x] **CloudEvents v1.0**: Standardized event format as canonical model
-  - Full CloudEvents v1.0 spec compliance
-  - Watermill message conversion utilities
-  - Protoflow extension attributes for reliability semantics
+| Proposed work | Acceptance test |
+| --- | --- |
+| Distinguish broker capability flags from adapter-level [delay behavior](docs/roadmap-delayed-delivery.md) | Publish identical dated reminders on every adapter. Verify the supported paths and reject unsupported scheduling in a new explicit API before publishing. Test clock skew, cancellation and JetStream delivery limits. Preserve ordinary publish behavior for current clients. |
+| Extend broker coverage beyond PostgreSQL, NATS and the [Moto round trip](examples/proto/main_test.go) | Add isolated Kafka and RabbitMQ jobs. Extend the emulator test with a redrive policy and a failed consumer. Restart consumers before and after acknowledgement. Record duplicate identities, recovery order, retained messages and failure destinations. Keep any real AWS test separate from emulator results. |
+| Add a documented interoperability profile for CloudEvents | Exchange representative envelopes with an independent implementation. Check reserved attributes, extension spelling, missing values, integer precision and binary data. Offer explicit strict validation while preserving the existing [consumer fallback](docs/cloudevents-model.md). |
+| Test distributed trace linkage across processes | Give the publisher and consumer separate tracing providers. Check parent identity after a normal delivery, retry and dead-letter forward. Reject malformed or untrusted parent context according to policy. Verify exported spans exclude payloads and credentials. |
 
-- [x] **Transport Capabilities**: Introspection API for transport features
-  - `SupportsDelay`, `SupportsNativeDLQ`, `SupportsOrdering`, `SupportsTracing`
-  - Per-transport capability functions
+## Later · Improve operations and integration
 
-- [x] **Handler Error Types**: Structured error returns for message lifecycle
-  - `ErrRetry` - Retry with backoff
-  - `ErrRetryAfter(duration)` - Retry after specific delay
-  - `ErrDeadLetter` - Send to dead letter queue
+| Proposed work | Acceptance test |
+| --- | --- |
+| Add a permission-aware view for stored joins and timers | Filter by permitted scope, status and deadline. Verify a read-only account cannot reschedule a timer. Race a reviewed cancellation with the clock and preserve exactly one terminal decision and an attributable record. |
+| Expand operator recovery drills | Rotate identity-provider keys and client credentials during a review, change grants, replace application pods and repeat a stale replay. Verify session invalidation, denied access, durable decisions and safe errors without exposing message bodies. |
+| Test resource isolation between busy and quiet queues | Flood one subscription while another receives occasional work. Measure lag and connection use, then test bounded concurrency and shutdown while deliveries are leased. Publish the conditions behind any performance claims. |
+| Maintain a release-to-release integration job with Hatch and APIWeaver | Generate a service from a customer-shaped contract, import it into a clean module and retry an accepted HTTP request after replacing workers. Check the API response, original submission ID, correlated activity and committed business result across supported version combinations. |
 
-### Middleware
+## Evidence to attach to a change
 
-- [x] **Correlation ID**: Automatic request tracing across services
-- [x] **Structured Logging**: Debug logging with metadata
-- [x] **Proto Validation**: Schema validation for protobuf messages
-- [x] **Outbox Pattern**: Reliable message delivery via outbox store
-- [x] **OpenTelemetry Tracing**: Distributed tracing with span propagation
-- [x] **Prometheus Metrics**: Request counts, latencies, and custom metrics
-- [x] **Retry with Backoff**: Configurable exponential backoff
-- [x] **Poison Queue**: Dead letter queue for failed messages
-- [x] **Panic Recovery**: Graceful error handling for panics
-- [x] **Job Hooks**: `OnJobStart`, `OnJobDone`, `OnJobError` callbacks for custom logging, metrics, alerting
-
-### Core Features
-
-- [x] **Type-Safe Handlers**: Generic `RegisterProtoHandler` and `RegisterJSONHandler`
-- [x] **Service Logger Abstraction**: Pluggable logging (slog, logrus, zerolog, etc.)
-- [x] **Configuration Validation**: Runtime validation with helpful error messages
-- [x] **Credential Redaction**: Safe logging of sensitive configuration
-- [x] **Graceful Shutdown**: Clean HTTP server and router shutdown
-- [x] **Custom Transport Factory**: Bring your own message broker
-- [x] **Metadata Propagation**: Automatic metadata handling across handlers
-- [x] **WebUI API**: Handler introspection endpoint with configurable CORS
-- [x] **DLQ Metrics**: Prometheus metrics for dead letter queue monitoring
-
----
-
-## 🚀 Planned Features
-
-### Priority 1: Production Readiness
-
-- [x] **PostgreSQL Transport**: Transactional job queue using PostgreSQL
-  - SKIP LOCKED for efficient concurrent consumers
-  - Built-in schema migrations
-  - Job scheduling with delayed messages
-  - Full DLQ management (list, replay, purge)
-
-- [ ] **Rate Limiting Middleware**: Token bucket / sliding window rate limiting
-  - Per-handler limits
-  - Per-queue limits
-  - Configurable overflow behavior
-
-- [ ] **Circuit Breaker Middleware**: Protect downstream services
-  - Configurable failure thresholds
-  - Half-open state for recovery
-  - Per-handler circuit breakers
-
-### Priority 2: Job Queue Features (inspired by [goqueue](https://github.com/saravanasai/goqueue))
-
-- [x] **Delayed Jobs**: Schedule jobs to run at a specific time (via SQLite transport)
-  - Set `protoflow_delay` metadata for delayed processing
-  - Supports durations like `30s`, `5m`, `1h`
-
-- [ ] **Job Priorities**: Priority queues for urgent work
-  - High/Medium/Low priority levels
-  - Weighted fair scheduling
-
-- [ ] **Worker Pools**: Configurable concurrent workers
-  - `WithWorkerCount(n)` option
-  - Graceful scaling
-
-- [x] **Dead Letter Queue Management** (via SQLite transport)
-  - Inspect failed jobs (`ListDLQMessages`)
-  - Replay individual jobs (`ReplayDLQMessage`)
-  - Bulk replay with filtering (`ReplayAllDLQ`)
-  - DLQ metrics and alerting (`DLQMetrics`)
-
-### Priority 3: Observability & Operations
-
-- [ ] **Enhanced Metrics**
-  - Queue depth gauges
-  - Processing latency histograms
-  - Error rate counters by error type
-  - Worker utilization metrics
-
-- [ ] **Health Checks**
-  - `/health` and `/ready` endpoints
-  - Transport connectivity checks
-  - Downstream dependency checks
-
-- [ ] **Structured Error Types**
-  - Retryable vs non-retryable errors
-  - Error classification middleware
-  - Error aggregation and reporting
-
-### Priority 4: Cloud & Enterprise
-
-- [ ] **Google Cloud Pub/Sub**: Native GCP support
-
-- [ ] **Redis Streams Transport**: Alternative to Kafka for simpler deployments
-
-- [ ] **Azure Service Bus**: Native Azure messaging support
-
-- [ ] **Schema Registry Integration**
-  - Confluent Schema Registry
-  - AWS Glue Schema Registry
-  - Schema evolution validation
-
-### Priority 5: Developer Experience
-
-- [ ] **CLI Tool** (`protoflow`)
-  - `protoflow init` - scaffold new service
-  - `protoflow handler add` - generate handler boilerplate
-  - `protoflow dlq list/replay` - DLQ management
-
-- [ ] **WebUI Dashboard**
-  - Real-time handler stats
-  - Message flow visualization
-  - DLQ browser with replay
-
----
-
-## 💡 Feature Requests
-
-Have an idea? Open an issue with the `enhancement` label!
-
-## 🤝 Contributing
-
-We welcome contributions! See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
-
-### Good First Issues
-
-- Add unit tests for uncovered code paths
-- Improve documentation and examples
-- Add transport-specific integration tests
-
----
-
-## 📚 Documentation & Examples
-
-The following examples are available in the `examples/` directory:
-
-| Example | Description |
-|---------|-------------|
-| `simple/` | Basic untyped handler with custom retry middleware |
-| `json/` | Type-safe JSON handler with metadata |
-| `proto/` | Type-safe Protobuf handler with validation |
-| `full/` | Complete example with multiple handlers and custom middleware |
-| `hooks/` | Job lifecycle hooks (OnJobStart, OnJobDone, OnJobError) |
-| `sqlite/` | SQLite transport with delayed message scheduling |
-| `postgres/` | PostgreSQL transport with delayed messages and DLQ |
-| `dlq_metrics/` | DLQ metrics collection with Prometheus |
-| `nats-cloudevents-delayed/` | NATS JetStream with CloudEvents and delayed delivery |
-
-Documentation guides:
-
-- [CloudEvents Model](docs/cloudevents-model.md) - CloudEvents v1.0 integration
-- [Protoflow Extensions](docs/protoflow-extensions.md) - Reliability extension attributes
-- [Transport Capabilities](docs/transport-capabilities.md) - Capability introspection API
-- [OpenTelemetry Tracing](docs/otel-tracing.md) - Distributed tracing integration
-- [AsyncAPI Integration](docs/asyncapi-integration.md) - AsyncAPI spec generation
-- [Delayed Delivery Roadmap](docs/roadmap-delayed-delivery.md) - Future delayed delivery plans
-- [Transport Comparison Guide](docs/transports/README.md) - Feature matrix for all transports
-- [Configuration Guide](docs/configuration/README.md) - Transport and middleware configuration
-- [Handlers Guide](docs/handlers/README.md) - Type-safe handler patterns
+Include the tested module versions, broker settings, workload, failure location, results and any skipped cases. For durability changes, compare a non-idempotent test effect such as a balance increment as well as row counts. For public Go changes, compile existing consumers and review a public API diff. For recovery screens, test keyboard access and small screens with read-only and replay roles.

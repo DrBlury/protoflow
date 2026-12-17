@@ -1,8 +1,8 @@
-# Configuration Guide
+# Configure a service
 
-Protoflow centralizes broker wiring, middleware, and dependencies via `protoflow.Config` and `protoflow.ServiceDependencies`.
+Choose one [transport](../transports/README.md) per service. Use `protoflow.Config` for connection and delivery settings. Put application hooks and optional features in `protoflow.ServiceDependencies`. Check the return values from construction, handler registration, startup and publication.
 
-## Transport Selection
+## Transport selection
 
 All ten built-in transports are registered on import of `github.com/drblury/protoflow`. Set `Config.PubSubSystem` to choose one. An empty value selects `channel`. The aliases `gochannel` and `postgresql` also work.
 
@@ -49,27 +49,54 @@ cfg := &protoflow.Config{
 }
 ```
 
-Startup logs omit connection settings. `Config.String` and structured `slog` output redact URL credentials and query strings. Review application error logs separately.
+The service creation message omits connection settings. `Config.String` and structured `slog` output redact URL passwords and query strings. Host names, paths and some usernames may remain visible. Review driver and application error logs separately.
 
 ### AWS SNS/SQS (`"aws"`)
 
 | Field | Purpose |
 |:------|:--------|
 | `AWSRegion` | AWS Region (required) |
-| `AWSAccountID` | Account ID for ARNs |
-| `AWSEndpoint` | Custom endpoint for LocalStack |
-| `AWSAccessKeyID` | Explicit credentials (optional) |
-| `AWSSecretAccessKey` | Explicit credentials (optional) |
+| `AWSAccountID` | Required for generated topic ARNs on AWS. Supply your test account ID for a local endpoint. |
+| `AWSEndpoint` | An explicit endpoint overrides the SDK setting for both SNS and SQS. Check both destinations before sending anything. |
+| `AWSAccessKeyID` | Supply with `AWSSecretAccessKey` for static credentials. |
+| `AWSSecretAccessKey` | Omit both fields to use the SDK credential chain. Supplying only one fails configuration validation. |
 
 ```go
 cfg := &protoflow.Config{
-    PubSubSystem: "aws",
-    AWSRegion:    "us-east-1",
-    AWSAccountID: "123456789012",
-    AWSEndpoint:  "http://localhost:4566", // LocalStack
-    PoisonQueue:  "failed-messages",
+    PubSubSystem:       "aws",
+    AWSRegion:          "us-east-1",
+    AWSAccountID:       "000000000000",
+    AWSEndpoint:        "http://127.0.0.1:4566", // Local emulator only
+    AWSAccessKeyID:     "test",
+    AWSSecretAccessKey: "test",
+    PoisonQueue:        "failed-messages",
 }
 ```
+
+These placeholder credentials are for a local emulator only. For `AWSEndpoint` use an absolute HTTP or HTTPS URL with a host and no user information, query or fragment. [Endpoint tests](../../transport/aws/endpoint_test.go) cover client configuration. Verify delivery, access, retries and recovery separately in the intended environment. Use topic names valid for the SNS topic and its corresponding SQS queue. Check broker-specific routing for CloudEvents dead letters before relying on an automatic `.dead` suffix.
+
+The adapter builds an SNS ARN from the region, account and topic. Pre-create the topics. Check permissions to read or create queues, set queue policies and subscribe. Existing resources may have policies that you need to preserve. The adapter can modify queue permissions. Use a dedicated queue for each topic. See the [SNS naming rules](https://docs.aws.amazon.com/sns/latest/api/API_CreateTopic.html) and [SQS naming rules](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_CreateQueue.html). A short name such as `orders-created` works for both standard resources.
+
+#### Try an order on Moto
+
+This [example](../../examples/proto/main.go) creates unique resources on a disposable emulator, sends a Protobuf order encoded as ProtoJSON and checks the processed order and correlation ID. From the repository root with Docker running, run the following in a POSIX shell. The subshell removes only the container it started.
+
+```sh
+(
+  set -eu
+  moto=$(docker run --rm -d -p 127.0.0.1::5000 motoserver/moto:5.1.12)
+  trap 'docker rm -f "$moto" >/dev/null' EXIT
+  export PROTOFLOW_TEST_MOTO_URL="http://$(docker port "$moto" 5000/tcp)"
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if curl -fs "$PROTOFLOW_TEST_MOTO_URL/" >/dev/null; then break; fi
+    sleep 1
+  done
+  curl -fsS "$PROTOFLOW_TEST_MOTO_URL/" >/dev/null
+  go run ./examples/proto
+)
+```
+
+Look for `Order A-1042 processed through both SNS topics and SQS queues`. Without that environment variable the example expects an emulator at `http://127.0.0.1:4566`. The [automated test](../../examples/proto/main_test.go) sets conflicting SDK endpoints to verify the override. Managed AWS permissions, quotas, visibility timeouts and redrive policies need separate tests.
 
 ### NATS (`"nats"`)
 
@@ -87,7 +114,9 @@ cfg := &protoflow.Config{
 
 Core NATS works without JetStream. Set `NATSConsumerGroup` to distribute deliveries across replicas. Leave it empty for broadcast. Startup waits for broker confirmation of each subscription.
 
-### NATS JetStream (`"nats-jetstream"`)
+### NATS JetStream
+
+Select `nats-jetstream` and set `NATS_URL` to your broker's address in this example.
 
 ```go
 cfg := &protoflow.Config{
@@ -125,7 +154,7 @@ cfg := &protoflow.Config{
 
 | Field | Purpose |
 |:------|:--------|
-| `IOFile` | File path for message persistence (default: `messages.log`) |
+| `IOFile` | Append-only file. Defaults to `messages.log`. Resubscription starts at the beginning. |
 
 ```go
 cfg := &protoflow.Config{
@@ -137,7 +166,7 @@ cfg := &protoflow.Config{
 
 ### SQLite (`"sqlite"`)
 
-Embedded database transport with delayed message support and built-in DLQ management.
+SQLite requires cgo and a C compiler. Use a persistent file to keep delayed messages and dead letters across restarts. The default file is `protoflow_queue.db` in the working directory.
 
 | Field | Purpose |
 |:------|:--------|
@@ -151,21 +180,47 @@ cfg := &protoflow.Config{
 }
 ```
 
-**Delayed Messages:** SQLite supports scheduling messages for future processing:
+For a raw message on SQLite or PostgreSQL, set the delay before publication.
 
 ```go
 msg := message.NewMessage(protoflow.CreateULID(), payload)
-msg.Metadata.Set("protoflow_delay", "30s")  // Process after 30 seconds
-msg.Metadata.Set("protoflow_delay", "5m")   // Process after 5 minutes
+msg.Metadata.Set("protoflow_delay", "5m")
+return svc.Publish(ctx, "reminders", msg)
 ```
 
-**Note:** See [Transport Comparison Guide](../transports/README.md) for detailed feature comparison.
+See [delayed delivery](../roadmap-delayed-delivery.md) for other adapters and timing limits.
 
 ### PostgreSQL (`"postgres"`)
 
-Set `PostgresURL` to a PostgreSQL connection string. Protoflow creates its queue tables in the `protoflow` schema. The database role must be able to create that schema and the tables on initial startup.
+Set `PostgresURL` to a PostgreSQL connection string. By default the service creates its queue tables in the `protoflow` schema and needs the corresponding permissions. For restricted serving roles use [pre-applied migrations](../postgres-upgrades.md) and transactional mode.
 
-`Config.PostgresMaxOpenConns` bounds the queue pool per process. Zero selects ten. Allow at least three, and reserve room for any separate application pool and replicas during rolling updates. In transactional mode, two slots stay outside the callback concurrency limit for claiming, renewal and settlement.
+`Config.PostgresMaxOpenConns` bounds the queue pool per process. Zero selects ten. An explicit limit must be 3–1,024. Reserve room for any separate application pool and replicas during rolling updates. In transactional mode, two slots stay outside the callback concurrency limit for claiming, renewal and settlement.
+
+#### Verify a poison forward
+
+The [PostgreSQL example](../../examples/postgres/main.go) publishes four immediate messages and one message eligible after five seconds. One immediate handler call returns `ErrUnprocessable`. In this example the poison middleware forwards that message to a separate topic. No worker consumes it.
+
+From the checkout, run this in a POSIX shell with Docker and OpenSSL. Use a fresh container for each run because the example reuses fixed message IDs.
+
+```sh
+(
+  set -eu
+  POSTGRES_PASSWORD=$(openssl rand -hex 18)
+  export POSTGRES_PASSWORD
+  pg=$(docker run --rm -d -p 127.0.0.1::5432 -e POSTGRES_PASSWORD -e POSTGRES_DB=protoflow postgres:16-alpine)
+  trap 'docker rm -f "$pg" >/dev/null' EXIT
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres >/dev/null; then break; fi
+    sleep 1
+  done
+  export POSTGRES_URL="postgres://postgres:$POSTGRES_PASSWORD@$(docker port "$pg" 5432/tcp)/protoflow?sslmode=disable"
+  go run ./examples/postgres
+  docker exec "$pg" psql -U postgres -d protoflow -Aqt -c \
+    "select topic,status,convert_from(payload,'UTF8') from protoflow.messages order by id"
+)
+```
+
+Expect `postgres.poison|pending|fail-order`. This is a queued message on a different topic. For native SQL dead letters and replay, see [queue operations](../operations.md).
 
 ### SQL delivery limits
 
@@ -194,7 +249,9 @@ Setting `RetryMaxRetries` to zero in Protoflow’s default chain selects the lib
 
 Transactional work uses [database-side timeouts](../transactional-workers.md#a-frozen-worker-can-still-hold-locks). `Config.PostgresTimeouts.Statement` and `Config.PostgresTimeouts.Idle` default to 15 seconds each. They bound one SQL command and the gap between commands in a transaction. Use a separate context deadline for the whole operation.
 
-Set `ServiceDependencies.PostgresTransactions` to commit handler writes through `postgres.Tx(ctx)` with the inbox and output queues. Set `PublishOnly` on the API replicas only. `Instance` adds a replica label to protected activity. [Read the crash matrix, setup and shutdown sequence](../transactional-workers.md) before enabling this mode. It uses native SQL retries and dead letters for all handler formats, including CloudEvents.
+Set `ServiceDependencies.PostgresTransactions` to commit handler writes through `postgres.Tx(ctx)` with the inbox and output queues. Set `PublishOnly` on the API replicas only. `Instance` adds a replica label to protected activity. [Read the crash matrix, setup and shutdown sequence](../transactional-workers.md) before enabling this mode. It uses native SQL retries and dead letters for all handler formats, including CloudEvents. Keep `PoisonQueue` empty. A separate outbox and custom handler transports are incompatible with this mode.
+
+Set `Config.PostgresRequireSchema` to require an existing verified schema. `Config.PostgresMaxInterruptions` defaults to zero, which records interruptions without automatically holding work. Choose a threshold from 1 to 1,000,000 only with a [review process](../interrupted-deliveries.md) in place. Both settings and `PostgresTimeouts` require transactional mode when explicitly enabled.
 
 ## Service lifecycle
 
@@ -235,7 +292,7 @@ JetStream reports a deleted durable or stream as `ErrSubscriptionLost`. If a pul
 
 For a host-managed shutdown, mark the API unavailable first. Drain outstanding requests with a bounded HTTP shutdown while the worker context remains live. Then cancel the worker context or call `Stop()` and collect the worker result before releasing dependencies. A custom subscriber should stop forwarding and close its output when its subscription context is cancelled. Always check individual publish errors. A ready local process can still lose its broker connection.
 
-## Common Configuration
+## Common configuration
 
 | Field | Description |
 |:------|:------------|
@@ -246,100 +303,75 @@ For a host-managed shutdown, mark the API unavailable first. Drain outstanding r
 | `SQLMaxDeliver` | [Total native SQL deliveries](#sql-delivery-limits) before moving a negatively acknowledged row to dead letters. |
 | `RetryInitialInterval` | Initial retry delay (default: 1s) |
 | `RetryMaxInterval` | Max retry backoff (default: 16s) |
-| `MetricsEnabled` | Enable Prometheus metrics |
-| `MetricsPort` | Port for `/metrics` endpoint |
-| `WebUIEnabled` | Enable handler introspection API |
+| `MetricsEnabled` | Enable the metrics middleware in the default chain. |
+| `MetricsPort` | Set a positive port with `MetricsEnabled` to mount `/metrics`. |
+| `WebUIEnabled` | Enable the handler summary API. Supply a dashboard handler separately to serve the UI. |
 | `WebUIPort` | Port for WebUI API (default: 8081) |
-| `OperationsToken` | Optional dedicated 32–256 character bearer token for [event traces and SQL dead-letter replay](../operations.md). Requires `WebUIEnabled`. |
-| `OperationsReadToken` | Optional distinct token for read-only inspection. Set it alone to disable all replay access. It follows the same format as `OperationsToken`. |
+| `OperationsToken` | Optional dedicated bearer token of 32–256 visible ASCII characters without spaces for [event traces and SQL dead-letter replay](../operations.md). Requires `WebUIEnabled`. |
+| `OperationsReadToken` | Optional distinct token for read-only inspection. In token-only deployments, set just the read token to disable replay. It follows the same format as `OperationsToken`. |
 | `WebUICORSAllowedOrigins` | Allowed origins for the public handler summary (e.g., `["*"]` or `["https://example.com"]`) |
 
-The metrics and handler endpoints have no built-in authentication. Set `HTTPBindHost: "127.0.0.1"` for private development. `WebUIEnabled` exposes the read-only `/api/handlers` endpoint. Supply `ServiceDependencies.Dashboard` to mount a page at `/`. The operations routes require a separate token and same-origin browser requests.
+Metrics, the dashboard page and token-only handler summaries can be public. Use `HTTPBindHost: "127.0.0.1"` for private development and check any separate metrics bind address. `WebUIEnabled` mounts `/api/handlers`. Supply `ServiceDependencies.Dashboard` to mount the page at `/`. Protected operations need credentials. [OIDC](../operations-access.md) also restricts handler summaries. Keep the listener private and use same-origin browser requests.
 
-CloudEvents preserve the event ID across retries. `RegisterCloudEventsHandler` accepts a display name and a positive `MaxAttempts` override. The default is three total attempts, including the first delivery. Size the retry budget to cover the intended attempts. Outside PostgreSQL transactional mode, failed events are forwarded to `<event-type>.dead` with their original type and source. If forwarding fails, the router gets an error. Broker redelivery depends on the selected transport. SQLite, PostgreSQL and JetStream support the `PublishEventAfter` delay field.
+The [CloudEvents delivery guide](../cloudevents-model.md#decide-what-a-failure-means) separates event attempts from local retries, broker redelivery and transactional PostgreSQL. [Check transport support](../roadmap-delayed-delivery.md) before relying on delayed messages.
 
-## Configuration Validation
+## Configuration validation
 
-Protoflow validates configuration at service creation:
+`protoflow.ValidateConfig(cfg)` checks configuration values without contacting brokers. `TryNewService` checks the configuration, constructs the selected transport and configures dependencies. Use `errors.As` with `protoflow.ConfigValidationError` for a configuration validation failure. Missing configuration and logger, broker failures and incompatible dependency choices may return different errors. `NewService` panics on construction failure.
 
 ```go
-// Panics on invalid config
-svc := protoflow.NewService(cfg, logger, ctx, deps)
-
-// Returns error on invalid config
-svc, err := protoflow.TryNewService(cfg, logger, ctx, deps)
-if err != nil {
-    var validationErr protoflow.ConfigValidationError
-    if errors.As(err, &validationErr) {
-        // Handle validation error
+func build(ctx context.Context, cfg *protoflow.Config, deps protoflow.ServiceDependencies) (*protoflow.Service, error) {
+    logger := protoflow.NewSlogServiceLogger(slog.Default())
+    svc, err := protoflow.TryNewService(cfg, logger, ctx, deps)
+    if err != nil {
+        var invalid protoflow.ConfigValidationError
+        if errors.As(err, &invalid) {
+            return nil, fmt.Errorf("check service configuration: %w", err)
+        }
+        return nil, err
     }
+    return svc, nil
 }
 ```
 
-You can also validate manually:
+## Service dependencies
 
-```go
-if err := protoflow.ValidateConfig(cfg); err != nil {
-    log.Fatal(err)
-}
-```
+Use named fields in [`protoflow.ServiceDependencies`](../../internal/runtime/service.go).
 
-## Service Dependencies
+| Field | When to set it |
+| --- | --- |
+| `Validator` | Check incoming Protobuf values and output values from handlers that opt into `ValidateOutgoing`. |
+| `Outbox` | Receive the event schema (or `unknown_event`), output UUID and payload string for each returned message before ordinary publication. This callback alone neither commits business writes atomically nor relays unsent rows. |
+| `Middlewares`, `DisableDefaultMiddlewares` | Append registrations or replace the default stack entirely. See the [hooks example](../../examples/hooks/main.go). |
+| `ErrorClassifier` | Categorize errors in handler statistics. Retry eligibility has its own policy. |
+| `TransportFactory` | Override transport construction for this service. |
+| `PostgresTransactions` | Use the native PostgreSQL queue, inbox, transactional handler context and atomic output publication. |
+| `PostgresSubscriptions` | Declare [durable subscriber names](../workflows.md) before admitting publications. Requires PostgreSQL transactions. |
+| `PublishOnly` | Register inputs for checks and operations without consuming them. Run separate workers against the same transactional PostgreSQL database. |
+| `Instance` | Attach a non-secret replica label to protected activity. |
+| `Dashboard` | Supply an HTTP handler for the public page, for example `dashboard.ForService("Shipping")`. Enable the Web UI listener separately. |
+| `OperationsOIDC` | Configure [operator sign-in and grants](../operations-access.md) on transactional PostgreSQL with the Web UI enabled. |
+| `OperationsService` | Set the service label for token-client audit records. Defaults to the OIDC service name or `default`. |
+| `OperationsHistory` | Record shared activity on a transactional PostgreSQL worker without exposing an operations listener or credentials. |
 
-`protoflow.ServiceDependencies` injects custom behavior:
+## Custom transports
 
-```go
-svc := protoflow.NewService(cfg, logger, ctx, protoflow.ServiceDependencies{
-    Validator:                 myProtoValidator,
-    Outbox:                    myOutboxStore,
-    Middlewares:               []protoflow.MiddlewareRegistration{...},
-    DisableDefaultMiddlewares: false,
-    TransportFactory:          myCustomFactory,
-    ErrorClassifier:           myErrorClassifier,
-})
-```
+Use `ServiceDependencies.TransportFactory` for a service-specific override. The [factory](../../internal/runtime/transport/factory.go) implements `Build(context.Context, *protoflow.Config, watermill.LoggerAdapter) (protoflow.Transport, error)`. Supply a Watermill publisher and subscriber and close partially created resources on errors.
 
-### Available Dependencies
+For a reusable adapter, register a [`transport.Builder`](../../transport/transport.go) and capability flags with [`transport.RegisterWithCapabilities`](../../transport/registry.go). The builder accepts `transport.Config` and returns `transport.Transport`. The [channel adapter](../../transport/channel/channel.go) is a small example. Register before construction and test readiness, cancellation, delivery after disconnect and shutdown.
 
-| Field | Type | Purpose |
-|:------|:-----|:--------|
-| `Validator` | `ProtoValidator` | Custom protobuf validation |
-| `Outbox` | `OutboxStore` | Persist events before publishing |
-| `Middlewares` | `[]MiddlewareRegistration` | Additional middleware |
-| `DisableDefaultMiddlewares` | `bool` | Skip default middleware stack |
-| `TransportFactory` | `TransportFactory` | Custom transport implementation |
-| `ErrorClassifier` | `ErrorClassifier` | Classify errors in handler statistics |
+## Default middleware order
 
-## Custom Transports
+The [default chain](../../internal/runtime/middleware.go) wraps handler calls from the outside in.
 
-Implement `TransportFactory` to add your own transport:
+1. Restore or assign a correlation ID.
+2. Log message identifiers and sizes.
+3. Start an [OpenTelemetry span](../otel-tracing.md).
+4. Record Prometheus metrics when enabled.
+5. Forward unprocessable errors to `PoisonQueue` when configured.
+6. Apply Protobuf input validation when a validator and schema are present.
+7. Retry eligible errors with exponential backoff.
+8. Pass successful returned messages to the configured outbox hook.
+9. Recover panics from the inner handler as errors.
 
-```go
-type gcpPubSubFactory struct {
-    client *pubsub.Client
-}
-
-func (f *gcpPubSubFactory) Build(ctx context.Context, conf *protoflow.Config, logger watermill.LoggerAdapter) (protoflow.Transport, error) {
-    pub := newGCPPublisher(f.client, logger)
-    sub := newGCPSubscriber(f.client, conf, logger)
-    return protoflow.Transport{Publisher: pub, Subscriber: sub}, nil
-}
-
-svc := protoflow.NewService(cfg, logger, ctx, protoflow.ServiceDependencies{
-    TransportFactory: &gcpPubSubFactory{client: client},
-})
-```
-
-## Default Middleware Order
-
-1. Correlation ID injector
-2. Message ID and size logging
-3. OpenTelemetry tracing
-4. Prometheus metrics
-5. Optional poison queue forwarder
-6. Protobuf validation
-7. Retry with exponential backoff
-8. Outbox persistence
-9. Panic recoverer
-
-Override by setting `DisableDefaultMiddlewares: true` and providing your own `Middlewares` slice.
+The outbox hook does not receive the destination topic or a full header map. A storage error can cause another handler attempt, even if an earlier output was already stored. Handle duplicate writes. Replacing the chain removes these defaults. If a custom retry policy wraps validation or outbox storage, test which failures repeat the business function. See [handler failure behavior](../handlers/README.md#delivery-and-failure-handling).

@@ -1,59 +1,58 @@
 package transport
 
-// Capabilities describes the features supported by a transport backend.
-// These are declarations. Check the adapter and broker configuration before relying on a feature.
+// Capabilities describes a static transport profile. It does not inspect a live
+// broker or confirm that features are enabled. Verify behavior through the
+// chosen adapter, broker configuration and the service's own handlers.
 type Capabilities struct {
-	// SupportsDelay indicates the transport can natively delay message delivery.
-	// When false, delayed delivery must be emulated by the application.
+	// SupportsDelay lets CloudEvents request delayed republication. Some
+	// adapters need extra broker configuration or deliver immediately.
 	SupportsDelay bool
 
-	// SupportsNativeDLQ indicates the transport has built-in dead letter queue support.
-	// When false, configure application-level routing if dead letters are needed.
+	// SupportsNativeDLQ marks broker or adapter support for dead letters.
+	// Use DLQOperations to check whether Protoflow can inspect and replay them.
 	SupportsNativeDLQ bool
 
-	// SupportsOrdering indicates the transport guarantees message ordering.
-	// When true, messages within a partition/stream are delivered in order.
+	// SupportsOrdering signals that an ordering mode is available. Partition
+	// choice, concurrency and retries can still change processing order.
 	SupportsOrdering bool
 
-	// SupportsTracing indicates the transport propagates tracing headers natively.
+	// SupportsTracing marks transport support for trace metadata. Configure
+	// propagation and instrumentation independently.
 	SupportsTracing bool
 
-	// SupportsBatching indicates the transport can batch multiple messages.
+	// SupportsBatching indicates that the transport can batch messages.
 	SupportsBatching bool
 
-	// SupportsAck indicates the transport supports explicit message acknowledgment.
-	SupportsAck bool
-
-	// SupportsNack indicates the transport supports negative acknowledgment (redelivery).
+	// SupportsAck and SupportsNack describe explicit settlement capabilities.
+	// They say nothing about whether an accepted publication survives a restart.
+	SupportsAck  bool
 	SupportsNack bool
 
-	// SupportsPriority indicates the transport supports message priority queues.
-	SupportsPriority bool
-
-	// SupportsPartitioning indicates the transport supports message partitioning.
+	// SupportsPriority and SupportsPartitioning flag broker features. They
+	// do not create queues or select a service-specific routing policy.
+	SupportsPriority     bool
 	SupportsPartitioning bool
 
-	// MaxMessageSize is the maximum message size in bytes (0 = unlimited/unknown).
+	// MaxMessageSize is an indicative size in bytes. Zero means unspecified.
 	MaxMessageSize int64
 
-	// MaxDelayDuration is the maximum delay duration supported (0 = unlimited/unknown).
+	// MaxDelayDuration is an indicative delay in milliseconds. Zero means unspecified.
 	MaxDelayDuration int64
 
-	// Name is the human-readable name of the transport.
+	// Name identifies this transport profile.
 	Name string
 
-	// Version is the transport/driver version.
+	// Version is optional driver information.
 	Version string
 }
 
-// RequiresDelayEmulation returns true if the transport needs application-level
-// delay handling because it doesn't support native delayed delivery.
+// RequiresDelayEmulation reports that this profile declares no delay support.
+// A false result still requires checking the adapter and broker configuration.
 func (c Capabilities) RequiresDelayEmulation() bool {
 	return !c.SupportsDelay
 }
 
-// RequiresDLQEmulation returns true if the transport needs application-level
-// DLQ routing because it doesn't support native dead letter queues.
+// RequiresDLQEmulation reports that this profile declares no dead-letter support.
 func (c Capabilities) RequiresDLQEmulation() bool {
 	return !c.SupportsNativeDLQ
 }
@@ -91,7 +90,7 @@ var (
 		SupportsNack:         false,
 		SupportsPriority:     false,
 		SupportsPartitioning: true,
-		MaxMessageSize:       1048576, // Default 1MB
+		MaxMessageSize:       1048576, // 1 MiB profile value
 	}
 
 	// RabbitMQCapabilities for RabbitMQ/AMQP transport.
@@ -118,7 +117,7 @@ var (
 		SupportsAck:       false,
 		SupportsNack:      false,
 		SupportsPriority:  false,
-		MaxMessageSize:    1048576, // Default 1MB
+		MaxMessageSize:    1048576, // 1 MiB profile value
 	}
 
 	// NATSJetStreamCapabilities for NATS JetStream transport.
@@ -132,7 +131,7 @@ var (
 		SupportsAck:       true,
 		SupportsNack:      true,
 		SupportsPriority:  false,
-		MaxMessageSize:    1048576, // Default 1MB
+		MaxMessageSize:    1048576, // 1 MiB profile value
 	}
 
 	// AWSCapabilities for AWS SNS/SQS transport.
@@ -146,7 +145,7 @@ var (
 		SupportsAck:       true,
 		SupportsNack:      true,
 		SupportsPriority:  false,
-		MaxMessageSize:    262144, // 256KB
+		MaxMessageSize:    262144, // 256 KiB profile value
 		MaxDelayDuration:  900000, // 15 minutes in ms
 	}
 

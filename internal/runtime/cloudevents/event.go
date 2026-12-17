@@ -1,9 +1,10 @@
-// Package cloudevents provides CloudEvents v1.0 compatible event types and utilities
-// for use within protoflow. This package implements the CloudEvents specification
-// with protoflow-specific extensions for reliability semantics.
+// Package cloudevents handles structured JSON envelopes with CloudEvents 1.0
+// attributes. Protoflow also uses extension names containing underscores, which
+// fall outside the CloudEvents attribute naming convention.
 package cloudevents
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -11,11 +12,11 @@ import (
 	idspkg "github.com/drblury/protoflow/internal/runtime/ids"
 )
 
-// SpecVersion is the CloudEvents specification version implemented.
+// SpecVersion is the specversion value accepted by Event.Validate.
 const SpecVersion = "1.0"
 
-// Event represents a CloudEvents v1.0 compliant event with protoflow extensions.
-// See https://github.com/cloudevents/spec/blob/v1.0/spec.md for specification details.
+// Event holds a structured envelope. Validation checks required fields and wire
+// conflicts. Callers must check their own URIs, extension format and data schema.
 type Event struct {
 	// Required attributes
 
@@ -32,7 +33,7 @@ type Event struct {
 	// Often contains the service name or URI of the producer.
 	Source string `json:"source"`
 
-	// ID uniquely identifies the event. If not set, a ULID will be generated.
+	// ID identifies the event within its source. New generates a ULID.
 	ID string `json:"id"`
 
 	// Optional attributes
@@ -102,7 +103,8 @@ func (e Event) WithDataSchema(schema string) Event {
 	return e
 }
 
-// WithExtension sets an extension attribute and returns the event.
+// WithExtension returns a copy with the extension. Validate and MarshalJSON
+// reject names reserved by the JSON envelope or transport metadata.
 func (e Event) WithExtension(key string, value any) Event {
 	e = e.Clone()
 	if e.Extensions == nil {
@@ -221,7 +223,8 @@ func (e Event) GetExtensionTime(key string) time.Time {
 	}
 }
 
-// Validate checks that the event has all required CloudEvents attributes.
+// Validate checks required fields, specversion, extension collisions and
+// base64 encoding. Marshal the event to check arbitrary payload values too.
 func (e Event) Validate() error {
 	if e.SpecVersion == "" {
 		return fmt.Errorf("specversion is required")
@@ -237,6 +240,25 @@ func (e Event) Validate() error {
 	}
 	if e.ID == "" {
 		return fmt.Errorf("id is required")
+	}
+	return e.checkEncoding()
+}
+
+// JSON extensions are flattened. Reject a collision before writing either
+// the payload or the transport metadata, including direct json.Marshal calls.
+func (e Event) checkEncoding() error {
+	for key := range e.Extensions {
+		if IsReserved(key) {
+			return fmt.Errorf("reserved CloudEvent extension %q", key)
+		}
+	}
+	if e.DataBase64 != nil {
+		if e.Data != nil {
+			return fmt.Errorf("data and data_base64 are mutually exclusive")
+		}
+		if _, err := base64.StdEncoding.Strict().DecodeString(*e.DataBase64); err != nil {
+			return fmt.Errorf("invalid data_base64: %w", err)
+		}
 	}
 	return nil
 }
@@ -293,6 +315,10 @@ func (e Event) Clone() Event {
 
 // MarshalJSON implements json.Marshaler for CloudEvents JSON format.
 func (e Event) MarshalJSON() ([]byte, error) {
+	if err := e.checkEncoding(); err != nil {
+		return nil, err
+	}
+
 	// Create a map for the flattened CloudEvents JSON format
 	m := make(map[string]any)
 
@@ -348,6 +374,9 @@ func (e *Event) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	decoded.unmarshalExtensions(m)
+	if err := decoded.checkEncoding(); err != nil {
+		return err
+	}
 	*e = decoded
 
 	return nil
@@ -414,11 +443,12 @@ func (e *Event) unmarshalOptionalAttrs(m map[string]json.RawMessage) error {
 		e.Data = v
 	}
 	if raw, ok := m["data_base64"]; ok {
-		var v string
-		if err := json.Unmarshal(raw, &v); err != nil {
-			return fmt.Errorf("invalid data_base64: %w", err)
+		if _, mixed := m["data"]; mixed {
+			return fmt.Errorf("data and data_base64 are mutually exclusive")
 		}
-		e.DataBase64 = &v
+		if err := json.Unmarshal(raw, &e.DataBase64); err != nil || e.DataBase64 == nil {
+			return fmt.Errorf("data_base64 must be a string")
+		}
 	}
 	return nil
 }
@@ -441,28 +471,31 @@ func (e *Event) unmarshalTime(raw json.RawMessage) error {
 	return nil
 }
 
-// knownCloudEventsAttrs returns the set of known CloudEvents attribute names.
-func knownCloudEventsAttrs() map[string]bool {
-	return map[string]bool{
-		"specversion":     true,
-		"type":            true,
-		"source":          true,
-		"id":              true,
-		"time":            true,
-		"datacontenttype": true,
-		"dataschema":      true,
-		"subject":         true,
-		"data":            true,
-		"data_base64":     true,
+// IsReserved reports names used by the JSON envelope or its Watermill metadata.
+// Reserved optional names stay reserved even when an event omits their value.
+func IsReserved(key string) bool {
+	switch key {
+	case "ce_specversion", "ce_type", "ce_source", "ce_id",
+		"ce_time", "ce_datacontenttype", "ce_subject", "ce_dataschema":
+		return true
 	}
+	return coreAttribute(key)
+}
+
+func coreAttribute(key string) bool {
+	switch key {
+	case "specversion", "type", "source", "id", "time", "datacontenttype",
+		"dataschema", "subject", "data", "data_base64":
+		return true
+	}
+	return false
 }
 
 // unmarshalExtensions parses extension attributes (anything not a known attribute).
 func (e *Event) unmarshalExtensions(m map[string]json.RawMessage) {
-	knownAttrs := knownCloudEventsAttrs()
 	e.Extensions = make(map[string]any)
 	for k, raw := range m {
-		if knownAttrs[k] {
+		if coreAttribute(k) {
 			continue
 		}
 		var v any
